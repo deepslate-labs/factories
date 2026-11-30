@@ -18,6 +18,7 @@
 //! back. This is why `dispatch_onto_loop` can be a public (`unsafe`) building
 //! block for hand-rolled run loops.
 
+use crate::actor::defer::Continuation;
 use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::Pin;
@@ -33,6 +34,15 @@ pub trait WorkConverter {
     /// This loop's unit of work, valid for `'a`.
     type Erased<'a>;
 
+    /// This loop's unit of *deferred* work: owned (it borrows neither the actor
+    /// nor the loop), run alongside the loop's dispatches without holding the
+    /// actor's lock, and resolving to an optional [`Continuation`] the loop
+    /// dispatches back onto the actor.
+    ///
+    /// Produced by [`IntoDeferredRunLoopWork`] (see
+    /// [`ActorContext::defer`](crate::actor::ActorContext::defer)).
+    type Deferred;
+
     /// Work that does nothing.
     fn empty<'a>() -> Self::Erased<'a>;
 }
@@ -46,6 +56,12 @@ pub trait WorkConverter {
 pub trait FutureWorkConverter: WorkConverter {
     /// View this converter's work as the `Send` future the standard loops drive.
     fn into_future<'a>(work: Self::Erased<'a>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+    /// View this converter's deferred work as the `Send` future the standard
+    /// loops drive.
+    fn deferred_into_future(
+        work: Self::Deferred,
+    ) -> Pin<Box<dyn Future<Output = Option<Continuation>> + Send>>;
 }
 
 /// Turn a handler's return value into a run loop's
@@ -60,6 +76,25 @@ pub trait IntoRunLoopWork<C: WorkConverter> {
     fn into_erased<'a>(self) -> C::Erased<'a>
     where
         Self: Sized + 'a;
+}
+
+/// Turn deferred work into a run loop's [`Deferred`](WorkConverter::Deferred)
+/// work.
+///
+/// `finish` maps the work's [`Output`](Self::Output) to what the loop does once
+/// it completes: `None` to just drop it
+/// ([`defer`](crate::actor::ActorContext::defer)), or a [`Continuation`] to
+/// dispatch back onto the actor
+/// ([`defer_continue`](crate::actor::ActorContext::defer_continue)). The
+/// framework supplies it; the converter only has to call it with the output.
+/// Keeping it a plain fn pointer means the converter never has to reason about
+/// what `finish` captures.
+pub trait IntoDeferredRunLoopWork<C: WorkConverter> {
+    /// What the work resolves to.
+    type Output;
+
+    /// Convert into the converter's deferred work.
+    fn into_deferred(self, finish: fn(Self::Output) -> Option<Continuation>) -> C::Deferred;
 }
 
 /// Erase `work` through converter `C`.
@@ -83,6 +118,7 @@ pub struct SendFutureConverter;
 
 impl WorkConverter for SendFutureConverter {
     type Erased<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+    type Deferred = Pin<Box<dyn Future<Output = Option<Continuation>> + Send>>;
 
     fn empty<'a>() -> Self::Erased<'a> {
         Box::pin(async {})
@@ -92,6 +128,29 @@ impl WorkConverter for SendFutureConverter {
 impl FutureWorkConverter for SendFutureConverter {
     fn into_future<'a>(work: Self::Erased<'a>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         work
+    }
+
+    fn deferred_into_future(
+        work: Self::Deferred,
+    ) -> Pin<Box<dyn Future<Output = Option<Continuation>> + Send>> {
+        work
+    }
+}
+
+// `F::Output: Send`: the output becomes the continuation's message, which then
+// lives on the (migrating) actor task until it is dispatched.
+impl<F> IntoDeferredRunLoopWork<SendFutureConverter> for F
+where
+    F: Future + Send + 'static,
+    F::Output: Send,
+{
+    type Output = F::Output;
+
+    fn into_deferred(
+        self,
+        finish: fn(F::Output) -> Option<Continuation>,
+    ) -> Pin<Box<dyn Future<Output = Option<Continuation>> + Send>> {
+        Box::pin(async move { finish(self.await) })
     }
 }
 

@@ -11,6 +11,7 @@ use core::marker::PhantomData;
 use state::SharedActorState;
 
 pub mod channel;
+pub mod defer;
 pub mod dispatch;
 pub mod event;
 pub mod extension;
@@ -178,8 +179,7 @@ pub trait AccessMode<A: Actor + ?Sized> {
 /// Context passed to a message handler of an actor.
 pub struct MessageHandlerContext<'a, M: Message, A: Actor + ?Sized, E: AccessMode<A> + 'a> {
     actor_access: E::Guard<'a>,
-    actor_state: &'a SharedActorState<A>,
-    self_ref: &'a handle::WeakActorHandle<A>,
+    actor: ActorContext<'a, A>,
     envelope: MessageEnvelope,
     _data: PhantomData<(M, fn() -> A, E)>,
 }
@@ -188,13 +188,11 @@ impl<'a, M: Message, A: Actor + ?Sized, E: AccessMode<A>> MessageHandlerContext<
     /// Create a new message handler context.
     ///
     /// Creation only succeeds if the envelope actually carries the correct message
-    /// type. `self_ref` is the actor's own weak handle, supplied by the run loop's
-    /// dispatch context (see [`ActorRunLoopDispatchContext::self_ref`]); pass
-    /// `None` from a loop that does not provide one.
+    /// type. `actor` is the actor's runtime services, usually built by the run
+    /// loop's dispatch context (see [`ActorRunLoopDispatchContext::actor_context`]).
     pub fn new(
         actor_access: E::Guard<'a>,
-        actor_state: &'a SharedActorState<A>,
-        self_ref: &'a handle::WeakActorHandle<A>,
+        actor: ActorContext<'a, A>,
         envelope: MessageEnvelope,
     ) -> Result<Self, MessageEnvelope> {
         if envelope.rtti() != M::RTTI {
@@ -203,7 +201,7 @@ impl<'a, M: Message, A: Actor + ?Sized, E: AccessMode<A>> MessageHandlerContext<
         }
 
         // SAFETY: We checked that M is indeed the payload type of the envelope
-        Ok(unsafe { Self::new_unchecked(actor_access, actor_state, self_ref, envelope) })
+        Ok(unsafe { Self::new_unchecked(actor_access, actor, envelope) })
     }
 
     /// Create a new message handler context.
@@ -213,14 +211,12 @@ impl<'a, M: Message, A: Actor + ?Sized, E: AccessMode<A>> MessageHandlerContext<
     /// of type `M`.
     pub unsafe fn new_unchecked(
         actor_access: E::Guard<'a>,
-        actor_state: &'a SharedActorState<A>,
-        self_ref: &'a handle::WeakActorHandle<A>,
+        actor: ActorContext<'a, A>,
         envelope: MessageEnvelope,
     ) -> Self {
         Self {
             actor_access,
-            actor_state,
-            self_ref,
+            actor,
             envelope,
             _data: PhantomData,
         }
@@ -231,7 +227,7 @@ impl<'a, M: Message, A: Actor + ?Sized, E: AccessMode<A>> MessageHandlerContext<
     /// The returned value borrows the run loop's state, not this context: it
     /// can be grabbed first and stays usable after the context is decomposed.
     pub fn actor_context(&self) -> ActorContext<'a, A> {
-        ActorContext::new(self.actor_state, self.self_ref)
+        self.actor
     }
 
     /// Access the actor guard.
@@ -263,7 +259,7 @@ impl<'a, M: Message, A: Actor + ?Sized, E: AccessMode<A>> MessageHandlerContext<
     }
 }
 
-// SAFETY: The guard's and shared state reference's sendability are
+// SAFETY: The guard's and actor context's sendability are
 //         reflected by the where-clause. The envelope's sendability is guaranteed
 //         by the boundary contracts: channels that transport deliveries across
 //         threads verify `MessageEnvelope::is_sendable` before doing so, and the
@@ -273,7 +269,7 @@ unsafe impl<'a, M: Message, A: Actor + ?Sized, E: AccessMode<A>> Send
     for MessageHandlerContext<'a, M, A, E>
 where
     E::Guard<'a>: Send,
-    SharedActorState<A>: Sync,
+    ActorContext<'a, A>: Send,
 {
 }
 
@@ -392,6 +388,16 @@ pub trait ActorRunLoopDispatchContext<A: Actor + ?Sized> {
     /// loop obtains it before spawning (the identity exists first) and threads
     /// it into its dispatch context.
     fn self_ref(&self) -> &handle::WeakActorHandle<A>;
+
+    /// Where handlers queue deferred work, if this loop supports deferring.
+    fn defer_queue(&self) -> Option<&defer::DeferQueue<A>> {
+        None
+    }
+
+    /// The actor's runtime services, as handed to its handlers.
+    fn actor_context(&self) -> ActorContext<'_, A> {
+        ActorContext::new(self.shared_state(), self.self_ref(), self.defer_queue())
+    }
 }
 
 /// Handle to the actor's own runtime services, available to message handlers
@@ -403,12 +409,85 @@ pub trait ActorRunLoopDispatchContext<A: Actor + ?Sized> {
 pub struct ActorContext<'a, A: Actor + ?Sized> {
     state: &'a SharedActorState<A>,
     self_ref: &'a handle::WeakActorHandle<A>,
+    defer: Option<&'a defer::DeferQueue<A>>,
 }
 
 impl<'a, A: Actor + ?Sized> ActorContext<'a, A> {
-    /// Create a context over the actor's shared state and weak self-reference.
-    pub fn new(state: &'a SharedActorState<A>, self_ref: &'a handle::WeakActorHandle<A>) -> Self {
-        Self { state, self_ref }
+    /// Create a context over the actor's shared state, weak self-reference and
+    /// defer queue.
+    ///
+    /// `defer` is where [`defer`](Self::defer) routes work: the run loop's
+    /// [`DeferQueue`](defer::DeferQueue) if it drives deferred work, `None` where
+    /// nothing can (deferring then drops the work and hands back an
+    /// already-aborted handle).
+    pub fn new(
+        state: &'a SharedActorState<A>,
+        self_ref: &'a handle::WeakActorHandle<A>,
+        defer: Option<&'a defer::DeferQueue<A>>,
+    ) -> Self {
+        Self {
+            state,
+            self_ref,
+            defer,
+        }
+    }
+
+    /// Run `work` without holding the actor's lock, alongside the actor's
+    /// message handling. Its output is dropped.
+    ///
+    /// The work's shape is the run loop's business (for the standard loops, a
+    /// `Send + 'static` future). It cannot borrow the actor - move what it needs
+    /// in. To get its result back into the actor, use
+    /// [`defer_continue`](Self::defer_continue).
+    ///
+    /// The work belongs to the actor: a graceful stop waits for it, a failure
+    /// drops it. Where nothing can drive it - in [`on_stop`](Actor::on_stop), or
+    /// under a loop without deferring support - it is dropped right away and the
+    /// returned handle is already aborted.
+    pub fn defer<W>(&self, work: W) -> defer::DeferHandle
+    where
+        W: work::IntoDeferredRunLoopWork<<A::RunLoop as ActorRunLoop<A>>::WorkConverter>,
+    {
+        self.push_deferred(work, |_| None)
+    }
+
+    /// Run `work` without holding the actor's lock, then send its result back to
+    /// the actor as a message.
+    ///
+    /// Like [`defer`](Self::defer), except that the output is dispatched to this
+    /// actor's `MessageHandler<R>` once the work finishes. The
+    /// continuation bypasses the mailbox: it is delivered even while the actor
+    /// drains after [`stop`](Self::stop), and is preferred over mailbox messages
+    /// (a soft preference - when a message arrives is not synchronized anyway).
+    ///
+    /// The actor may have handled other messages in between: the continuation's
+    /// handler must not assume the state it was deferred from.
+    pub fn defer_continue<W, R>(&self, work: W) -> defer::DeferHandle
+    where
+        W: work::IntoDeferredRunLoopWork<
+                <A::RunLoop as ActorRunLoop<A>>::WorkConverter,
+                Output = R,
+            >,
+        R: Message,
+        A: MessageHandler<R>,
+    {
+        self.push_deferred(work, defer::Continuation::of::<A, R>)
+    }
+
+    fn push_deferred<W>(
+        &self,
+        work: W,
+        finish: fn(W::Output) -> Option<defer::Continuation>,
+    ) -> defer::DeferHandle
+    where
+        W: work::IntoDeferredRunLoopWork<<A::RunLoop as ActorRunLoop<A>>::WorkConverter>,
+    {
+        match self.defer {
+            // The origin is grabbed here, synchronously in the deferring handler:
+            // the continuation is caused by the message being handled now.
+            Some(queue) => queue.push(work.into_deferred(finish), dispatch::SendOrigin::current()),
+            None => defer::DeferHandle::aborted(),
+        }
     }
 
     /// The actor's own weak handle.

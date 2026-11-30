@@ -227,6 +227,19 @@ pub fn instrument_handler<A: Actor + ?Sized, F: Future<Output = ()>>(
     }
 }
 
+/// Run `fut` with the frame `stamp` was taken from as the current one: for work
+/// done on an actor's behalf away from its handler (deferred work), so its sends
+/// and spawns are attributed to that actor and the event it was handling.
+pub(crate) fn with_stamp_frame<F: Future>(stamp: CaptureStamp, fut: F) -> WithFrame<F> {
+    WithFrame {
+        frame: stamp.from.map(|actor| CaptureFrame {
+            actor,
+            handling: stamp.caused_by,
+        }),
+        inner: fut,
+    }
+}
+
 /// Future that makes `frame` the current capture frame on this thread for each
 /// poll of `inner`, restoring the previous frame afterward - the same per-poll
 /// enter/exit pattern as `tracing`'s `Instrument`.

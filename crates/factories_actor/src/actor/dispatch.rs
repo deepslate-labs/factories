@@ -209,8 +209,7 @@ macro_rules! declare_static_async_dispatcher {
                 let ctx = unsafe {
                     $crate::actor::MessageHandlerContext::<$message, $actor, Mode>::new_unchecked(
                         guard,
-                        $crate::actor::ActorRunLoopDispatchContext::shared_state(dispatch_context),
-                        $crate::actor::ActorRunLoopDispatchContext::self_ref(dispatch_context),
+                        $crate::actor::ActorRunLoopDispatchContext::actor_context(dispatch_context),
                         envelope,
                     )
                 };
@@ -488,12 +487,23 @@ impl DispatchedActorMessageContext {
     /// `Terminated` delivery) the capture stamp is `None`, correctly recording an
     /// external origin. Deferring it past an `.await` would capture the wrong frame.
     pub fn of(envelope: MessageEnvelope) -> Self {
+        Self::with_origin(envelope, SendOrigin::current())
+    }
+
+    /// Build the dispatch context for a send whose origin was grabbed earlier.
+    ///
+    /// For sends that are *assembled* away from where they were *caused* - a
+    /// deferred continuation is built when its work finishes, but its origin is
+    /// the handler that deferred it.
+    pub fn with_origin(envelope: MessageEnvelope, origin: SendOrigin) -> Self {
+        #[cfg(not(any(feature = "tracing", feature = "capture")))]
+        let _ = origin;
         Self {
             envelope,
             #[cfg(feature = "tracing")]
-            span: tracing::Span::current(),
+            span: origin.span,
             #[cfg(feature = "capture")]
-            capture: crate::capture::current_stamp(),
+            capture: origin.capture,
         }
     }
 
@@ -523,6 +533,54 @@ impl DispatchedActorMessageContext {
                 dispatch,
             },
         )
+    }
+}
+
+/// The ambient context of a send site: the current `tracing` span and - under
+/// `capture` - the sender's loop-scoped capture frame.
+///
+/// [`current`](Self::current) must run synchronously at the site that *causes*
+/// the send (see [`DispatchedActorMessageContext::of`]); the origin can then be
+/// carried to wherever the message is finally assembled.
+#[derive(Debug, Clone)]
+pub struct SendOrigin {
+    #[cfg(feature = "tracing")]
+    span: tracing::Span,
+    #[cfg(feature = "capture")]
+    capture: crate::capture::CaptureStamp,
+}
+
+impl SendOrigin {
+    /// Grab the origin of the current call site.
+    pub fn current() -> Self {
+        Self {
+            #[cfg(feature = "tracing")]
+            span: tracing::Span::current(),
+            #[cfg(feature = "capture")]
+            capture: crate::capture::current_stamp(),
+        }
+    }
+
+    /// Wrap work done on behalf of this origin, away from it - deferred work:
+    /// it runs under a span child of the origin's span, with the origin's
+    /// capture frame current, so whatever it sends or spawns is attributed to
+    /// the deferring actor and the message it was handling.
+    pub fn instrument_deferred<F: Future>(
+        &self,
+        actor: &'static str,
+        actor_id: crate::actor::supervision::ActorId,
+        fut: F,
+    ) -> impl Future<Output = F::Output> + use<F> {
+        #[cfg(feature = "capture")]
+        let fut = crate::capture::with_stamp_frame(self.capture, fut);
+        #[cfg(feature = "tracing")]
+        let fut = tracing::Instrument::instrument(
+            fut,
+            crate::obs::deferred_span(&self.span, actor, actor_id),
+        );
+        #[cfg(not(feature = "tracing"))]
+        let _ = (actor, actor_id);
+        fut
     }
 }
 

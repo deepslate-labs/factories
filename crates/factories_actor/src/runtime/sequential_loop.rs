@@ -1,16 +1,22 @@
+use crate::actor::defer::DeferQueue;
 use crate::actor::event::EventDriver;
 use crate::actor::handle::WeakActorHandle;
 use crate::actor::state::SharedActorState;
 use crate::actor::work::SendFutureConverter;
 use crate::actor::{Actor, ActorRunLoop, SerializedDispatch};
-use crate::runtime::loop_support::{self, StandardDispatchContext, StandardLoop};
+use crate::runtime::loop_support::{self, DeferredSet, StandardDispatchContext, StandardLoop};
 use crate::spawn::SpawnableRunLoop;
+use alloc::collections::VecDeque;
 use core::fmt::{Debug, Formatter};
+use core::pin::pin;
+use futures::future::{Either, pending, select};
 
 /// Run loop that runs message handlers strictly sequentially.
 ///
 /// Each dispatch - lock acquisition and handler - is driven to completion
-/// before the next is pulled. This makes the loop a [`SerializedDispatch`]
+/// before the next is pulled. Deferred work
+/// ([`ActorContext::defer`](crate::actor::ActorContext::defer)) runs alongside;
+/// its continuations are dispatched like any other message. This makes the loop a [`SerializedDispatch`]
 /// provider, enabling lock-eliding strategies such as
 /// [`UnguardedLock`](crate::runtime::lock::UnguardedLock).
 ///
@@ -25,9 +31,10 @@ impl<A: Actor<RunLoop = Self> + ?Sized> StandardLoop<A> for SequentialRunLoop<A>
         lock_strategy: A::LockStrategy,
         shared: SharedActorState<A>,
         self_ref: WeakActorHandle<A>,
+        defer: DeferQueue<A>,
     ) -> Self {
         Self {
-            dispatch_context: StandardDispatchContext::new(lock_strategy, shared, self_ref),
+            dispatch_context: StandardDispatchContext::new(lock_strategy, shared, self_ref, defer),
         }
     }
 
@@ -42,33 +49,81 @@ impl<A: Actor<RunLoop = Self> + ?Sized> StandardLoop<A> for SequentialRunLoop<A>
         A::Error: Send + Sync,
         WeakActorHandle<A>: Send + Sync,
     {
+        let ctx = &self.dispatch_context;
+        let mut mailbox_open = true;
+        let mut deferred = DeferredSet::default();
+        // Continuations that came back while a handler ran: next in line.
+        let mut continuations = VecDeque::new();
+
         loop {
             // A handler failed or panicked: stop pulling (the stop hook still
             // runs, with the recorded reason).
-            if self.dispatch_context.shared().is_compromised() {
+            if ctx.shared().is_compromised() {
                 break;
             }
 
-            let handler = match self
-                .dispatch_context
-                .next_dispatch(&mut driver, &mut mailbox)
-                .await
-            {
-                Ok(Some(handler)) => handler,
-                // The driver stopped the loop.
-                Ok(None) => break,
-                Err(panic) => {
-                    self.dispatch_context.shared().record_panic(panic);
-                    break;
+            let handler = match continuations.pop_front() {
+                Some(handler) => handler,
+                None => {
+                    // Drained: mailbox ended, and with no handler running
+                    // nothing can defer more.
+                    if !mailbox_open && ctx.deferred_idle(&deferred) {
+                        break;
+                    }
+
+                    let continuation = pin!(ctx.next_deferred(&mut deferred));
+                    let pull = mailbox_open;
+                    let dispatch = pin!(async {
+                        if pull {
+                            ctx.next_dispatch(&mut driver, &mut mailbox).await
+                        } else {
+                            // Ended: don't ask the driver again.
+                            pending().await
+                        }
+                    });
+                    let next = select(continuation, dispatch);
+                    match next.await {
+                        Either::Left((Ok(Some(handler)), _))
+                        | Either::Right((Ok(Some(handler)), _)) => handler,
+                        // A deferred work finished without a continuation:
+                        // check the drain again.
+                        Either::Left((Ok(None), _)) => continue,
+                        // The driver ended the mailbox.
+                        Either::Right((Ok(None), _)) => {
+                            mailbox_open = false;
+                            continue;
+                        }
+                        Either::Left((Err(panic), _)) | Either::Right((Err(panic), _)) => {
+                            ctx.shared().record_panic(panic);
+                            break;
+                        }
+                    }
                 }
             };
 
-            if let Some(panic) = loop_support::drive_capturing_panics(handler).await {
-                self.dispatch_context.shared().record_panic(panic);
+            // Deferred work keeps running alongside the handler.
+            let mut handler = pin!(loop_support::drive_capturing_panics(handler));
+            let panic = loop {
+                match select(handler.as_mut(), pin!(ctx.next_deferred(&mut deferred))).await {
+                    Either::Left((panic, _)) => break panic,
+                    Either::Right((Ok(Some(continuation)), _)) => {
+                        continuations.push_back(continuation);
+                    }
+                    Either::Right((Ok(None), _)) => {}
+                    Either::Right((Err(panic), _)) => break Some(panic),
+                }
+            };
+
+            if let Some(panic) = panic {
+                ctx.shared().record_panic(panic);
                 break;
             }
         }
 
+        // Pending continuations and deferred work cut short by a failure or
+        // panic go now.
+        drop(continuations);
+        drop(deferred);
         self.dispatch_context.run_stop_hook().await;
     }
 }

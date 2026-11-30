@@ -269,3 +269,129 @@ async fn a_panicked_actor_emits_exactly_one_died() {
         deaths[0],
     );
 }
+
+// -- deferred continuations -----------------------------------------------------
+
+#[derive(Debug, factories::message::Message)]
+struct Fetched;
+
+/// Sent by deferred work, not as its continuation.
+#[derive(Debug, factories::message::Message)]
+struct Relayed;
+
+#[derive(Actor)]
+#[actor(lock = UnguardedLock<Self>, run_loop = SequentialRunLoop<Self>)]
+struct Deferrer;
+
+#[factories::messages]
+impl Deferrer {
+    #[handler]
+    fn fetch(&self, #[context] cx: ActorContext<'_, Self>) {
+        cx.defer_continue(async { Fetched });
+    }
+
+    /// Defers work that itself sends to the actor.
+    #[handler]
+    fn relay_later(&self, #[context] cx: ActorContext<'_, Self>) {
+        let me = cx.actor_ref().expect("running");
+        cx.defer(async move {
+            let _ = me.tell(Relayed).send().await;
+        });
+    }
+
+    #[handler(message = Relayed)]
+    fn relayed(&self, #[message] _relayed: Relayed, #[context] cx: ActorContext<'_, Self>) {
+        cx.stop();
+    }
+
+    #[handler(message = Fetched)]
+    fn fetched(&self, #[message] _fetched: Fetched, #[context] cx: ActorContext<'_, Self>) {
+        cx.stop();
+    }
+}
+
+#[tokio::test]
+async fn continuation_is_caused_by_the_deferring_message() {
+    let spawner = TokioTaskSpawner::current();
+    let sink = Arc::new(Collected::default());
+    let sink_dyn: Arc<dyn CaptureSink> = sink.clone();
+
+    let handle = ActorLauncher::default()
+        .with_extension(CAPTURE_SINK, sink_dyn)
+        .spawn_ready(&spawner, Deferrer)
+        .await
+        .expect("infallible init");
+
+    handle.fetch().await.expect("ask");
+    handle.state().wait_for_terminal().await;
+
+    let events = sink.0.lock().expect("sink mutex");
+    let message = |name: &str| {
+        events
+            .iter()
+            .find_map(|e| match e {
+                CaptureEvent::Message {
+                    id,
+                    from,
+                    to,
+                    message_type,
+                    caused_by,
+                    ..
+                } if *message_type == name => Some((*id, *from, *to, *caused_by)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no {name} edge in {events:?}"))
+    };
+
+    let (fetch_id, ..) = message("Fetch");
+    let (_, from, to, caused_by) = message("Fetched");
+    assert_eq!(from, Some(to), "the continuation is a self-send");
+    assert_eq!(
+        caused_by,
+        Some(fetch_id),
+        "the continuation is caused by the message that deferred it"
+    );
+}
+
+#[tokio::test]
+async fn deferred_work_sends_on_behalf_of_the_deferring_message() {
+    let spawner = TokioTaskSpawner::current();
+    let sink = Arc::new(Collected::default());
+    let sink_dyn: Arc<dyn CaptureSink> = sink.clone();
+
+    let handle = ActorLauncher::default()
+        .with_extension(CAPTURE_SINK, sink_dyn)
+        .spawn_ready(&spawner, Deferrer)
+        .await
+        .expect("infallible init");
+
+    handle.relay_later().await.expect("ask");
+    handle.state().wait_for_terminal().await;
+
+    let events = sink.0.lock().expect("sink mutex");
+    let message = |name: &str| {
+        events
+            .iter()
+            .find_map(|e| match e {
+                CaptureEvent::Message {
+                    id,
+                    from,
+                    to,
+                    message_type,
+                    caused_by,
+                    ..
+                } if *message_type == name => Some((*id, *from, *to, *caused_by)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no {name} edge in {events:?}"))
+    };
+
+    let (relay_id, ..) = message("RelayLater");
+    let (_, from, to, caused_by) = message("Relayed");
+    assert_eq!(from, Some(to), "sent by the deferring actor, not from outside");
+    assert_eq!(
+        caused_by,
+        Some(relay_id),
+        "caused by the message whose handler deferred the work"
+    );
+}

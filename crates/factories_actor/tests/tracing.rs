@@ -648,3 +648,68 @@ async fn message_handler_span_parents_to_the_call_site() {
         "the handler span must be parented to the send-site span"
     );
 }
+
+// An actor that defers work from its start hook.
+struct Deferring;
+
+declare_actor_rtti!(DEFERRING_RTTI, Deferring);
+
+// SAFETY: The RTTI is declared for exactly this type.
+unsafe impl Actor for Deferring {
+    const RTTI: &'static ActorRtti = DEFERRING_RTTI;
+
+    type Channel = TokioMpscActorChannel;
+    type Error = core::convert::Infallible;
+    type RuntimeBinder = StaticOnlyBinder;
+    type LockStrategy = UnguardedLock<Deferring>;
+    type RunLoop = SequentialRunLoop<Deferring>;
+    type TypedHandle = TypedActorHandle<Self>;
+    type SharedData = ();
+    type EventDriver = DefaultMailboxDriver;
+
+    fn on_start<'a>(
+        &'a mut self,
+        cx: ActorContext<'a, Self>,
+    ) -> impl IntoRunLoopWork<<Self::RunLoop as ActorRunLoop<Self>>::WorkConverter> + 'a {
+        // Deferred from inside the hook future, i.e. under its span.
+        async move {
+            cx.defer(async {});
+        }
+    }
+}
+
+#[tokio::test]
+async fn deferred_work_runs_under_a_child_of_the_deferring_span() {
+    install_subscriber();
+    let spawner = TokioTaskSpawner::current();
+
+    let handle = ActorLauncher::default()
+        .spawn_ready(&spawner, Deferring)
+        .await
+        .expect("init");
+    // Graceful: the stop waits for the deferred work.
+    let state = handle.state().clone();
+    drop(handle);
+    state.wait_for_terminal().await;
+
+    let records = records_for("Deferring");
+    let on_start = records
+        .iter()
+        .find(|r| r.is_span && r.name == "factories.on_start")
+        .expect("a start-hook span");
+    let deferred = records
+        .iter()
+        .find(|r| r.is_span && r.name == "factories.deferred")
+        .expect("a deferred-work span");
+
+    assert_eq!(deferred.level, Level::TRACE);
+    assert_eq!(
+        deferred.parent,
+        Some(on_start.id),
+        "parented to the span the work was deferred from"
+    );
+    assert_eq!(
+        deferred.field("actor.id"),
+        Some(state.id().as_usize().to_string().as_str())
+    );
+}

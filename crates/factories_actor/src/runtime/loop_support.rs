@@ -7,18 +7,24 @@
 //! bricks factor out the rest, so the built-in loops (and any user loop) shrink
 //! to their scheduling structure.
 
+use crate::actor::defer::{DeferQueue, DeferredEntry, ReadyContinuation};
 use crate::actor::event::{EventContext, EventDriver};
 use crate::actor::handle::WeakActorHandle;
 use crate::actor::lifecycle::{CapturedPanic, StopReason, TerminationReason};
 use crate::actor::state::SharedActorState;
+use crate::actor::supervision::ActorId;
 use crate::actor::work::{FutureWorkConverter, into_work};
 use crate::actor::{
     Actor, ActorContext, ActorInit, ActorRunLoop, ActorRunLoopDispatchContext, LockStrategy,
 };
 use alloc::boxed::Box;
 use core::fmt::{Debug, Formatter};
-use core::future::Future;
+use core::future::{Future, poll_fn};
 use core::pin::Pin;
+use core::task::Poll;
+use futures::StreamExt;
+use futures::future::Abortable;
+use futures::stream::FuturesUnordered;
 
 /// The unit of work the standard run loops drive: a `Send` future.
 /// [`next_dispatch`](StandardDispatchContext::next_dispatch) gets the converter's
@@ -54,6 +60,52 @@ where
     capture_unwind(work).await.err()
 }
 
+/// Deferred work a [`DeferredSet`] is running: its continuation, if any.
+type RunningDeferred =
+    Pin<Box<dyn Future<Output = Result<Option<ReadyContinuation>, CapturedPanic>> + Send>>;
+
+/// Run one piece of deferred work to its outcome: its continuation (`None` if
+/// it has none or was aborted), or the panic it raised.
+fn run_deferred<A>(entry: DeferredEntry<A>, actor_id: ActorId) -> RunningDeferred
+where
+    A: Actor + ?Sized,
+    <A::RunLoop as ActorRunLoop<A>>::WorkConverter: FutureWorkConverter,
+{
+    let DeferredEntry {
+        work,
+        registration,
+        ticket,
+    } = entry;
+    let work =
+        <<A::RunLoop as ActorRunLoop<A>>::WorkConverter as FutureWorkConverter>::deferred_into_future(work);
+    let work = ticket
+        .origin()
+        .instrument_deferred(A::RTTI.name(), actor_id, work);
+
+    Box::pin(async move {
+        // An aborted work has no continuation.
+        let continuation = capture_unwind(Abortable::new(work, registration))
+            .await?
+            .unwrap_or(None);
+        Ok(continuation.map(|continuation| ticket.ready(continuation)))
+    })
+}
+
+/// The deferred work a standard loop is running, driven by
+/// [`next_deferred`](StandardDispatchContext::next_deferred).
+#[derive(Default)]
+pub struct DeferredSet {
+    running: FuturesUnordered<RunningDeferred>,
+}
+
+impl Debug for DeferredSet {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DeferredSet")
+            .field("running", &self.running.len())
+            .finish()
+    }
+}
+
 /// The dispatch context shared by the standard run loops: the actor's lock
 /// strategy plus its shared state.
 ///
@@ -64,32 +116,72 @@ pub struct StandardDispatchContext<A: Actor + ?Sized> {
     lock_strategy: A::LockStrategy,
     shared: SharedActorState<A>,
     self_ref: WeakActorHandle<A>,
+    defer: DeferQueue<A>,
 }
 
 impl<A: Actor + ?Sized> StandardDispatchContext<A> {
-    /// Build the context from the actor's lock strategy, shared state and weak
-    /// self-reference (the actor's own handle, used for [`ActorContext::actor_ref`]).
+    /// Build the context from the actor's lock strategy, shared state, weak
+    /// self-reference (the actor's own handle, used for [`ActorContext::actor_ref`])
+    /// and defer queue (possibly already holding work deferred from `on_start`).
     pub fn new(
         lock_strategy: A::LockStrategy,
         shared: SharedActorState<A>,
         self_ref: WeakActorHandle<A>,
+        defer: DeferQueue<A>,
     ) -> Self {
         Self {
             lock_strategy,
             shared,
             self_ref,
+            defer,
         }
     }
 
-    /// The actor's shared state (lifecycle, failure).
-    pub fn shared(&self) -> &SharedActorState<A> {
-        &self.shared
+    /// The next continuation from deferred work: takes newly deferred work into
+    /// `deferred` and drives it, producing the [`StandardWork`] that dispatches
+    /// a finished work's continuation.
+    ///
+    /// `Ok(None)` means a piece of work finished without one (it had none, or
+    /// was aborted) - a loop waiting for the deferred work to go
+    /// [idle](Self::deferred_idle) checks again there. Pending while nothing
+    /// is running. `Err` is a panic of the deferred work.
+    ///
+    /// Deferred work only makes progress while this is polled.
+    pub async fn next_deferred<'ctx>(
+        &'ctx self,
+        deferred: &mut DeferredSet,
+    ) -> Result<Option<StandardWork<'ctx>>, CapturedPanic>
+    where
+        A::RunLoop: ActorRunLoop<A, DispatchContext = Self>,
+        <A::RunLoop as ActorRunLoop<A>>::WorkConverter: FutureWorkConverter,
+    {
+        let outcome = poll_fn(|cx| {
+            while let Poll::Ready(entry) = self.defer.poll_next(cx) {
+                deferred
+                    .running
+                    .push(run_deferred::<A>(entry, self.shared.id()));
+            }
+            match deferred.running.poll_next_unpin(cx) {
+                Poll::Ready(Some(outcome)) => Poll::Ready(outcome),
+                // Nothing running: wait for a defer, registered above.
+                Poll::Ready(None) | Poll::Pending => Poll::Pending,
+            }
+        })
+        .await?;
+
+        Ok(outcome.and_then(|ready| self.dispatch_continuation(ready)))
+    }
+
+    /// Whether no deferred work is running in `deferred` or waiting to be
+    /// taken. Only handlers can defer, so with none running this stays true.
+    pub fn deferred_idle(&self, deferred: &DeferredSet) -> bool {
+        deferred.running.is_empty() && self.defer.is_empty()
     }
 
     /// One dispatch turn: ask the `driver` for the next message - it owns the
     /// mailbox-polling decision - and produce the [`StandardWork`] that acquires
     /// the lock and runs the handler, ready to drive. `Ok(None)` means the
-    /// driver stopped the loop.
+    /// driver ended the mailbox; the loop does not ask again after that.
     pub async fn next_dispatch<'ctx, 'turn, D, M>(
         &'ctx self,
         driver: &'turn mut D,
@@ -126,6 +218,30 @@ impl<A: Actor + ?Sized> StandardDispatchContext<A> {
         .await
     }
 
+    /// The dispatch of a continuation, or `None` if its work was aborted
+    /// meanwhile.
+    fn dispatch_continuation(&self, ready: ReadyContinuation) -> Option<StandardWork<'_>>
+    where
+        A::RunLoop: ActorRunLoop<A, DispatchContext = Self>,
+        <A::RunLoop as ActorRunLoop<A>>::WorkConverter: FutureWorkConverter,
+    {
+        let message = ready.into_dispatched::<A>()?;
+        // SAFETY: `into_dispatched` checked the continuation was built for `A`,
+        //         and it is dispatched from inside the loop, onto this - `A`'s -
+        //         dispatch context.
+        let erased = unsafe { message.dispatch_onto_loop::<A>(self) };
+        Some(
+            <<A::RunLoop as ActorRunLoop<A>>::WorkConverter as FutureWorkConverter>::into_future(
+                erased,
+            ),
+        )
+    }
+
+    /// The actor's shared state (lifecycle, failure).
+    pub fn shared(&self) -> &SharedActorState<A> {
+        &self.shared
+    }
+
     /// Run the actor's stop hook and consume the context.
     ///
     /// Called once the loop has quiesced (no more dispatches in flight), so the
@@ -137,10 +253,13 @@ impl<A: Actor + ?Sized> StandardDispatchContext<A> {
         A: Sized + Send,
         <A::RunLoop as ActorRunLoop<A>>::WorkConverter: FutureWorkConverter,
     {
+        // Work still queued here was never taken by the loop (a failure or
+        // panic cut it short): it is dropped with the queue.
         let StandardDispatchContext {
             lock_strategy,
             shared,
             self_ref,
+            defer: _,
         } = self;
 
         // Observable transition; a no-op if the actor never reached `Running`.
@@ -156,7 +275,7 @@ impl<A: Actor + ?Sized> StandardDispatchContext<A> {
         // Sole owner now: reclaim the actor by value for the by-value stop hook,
         // erase its work through the loop's converter, and drive it.
         let actor = lock_strategy.into_inner();
-        let cx = ActorContext::new(&shared, &self_ref);
+        let cx = ActorContext::new(&shared, &self_ref, None);
         let stop = into_work::<<A::RunLoop as ActorRunLoop<A>>::WorkConverter, _>(
             actor.on_stop(reason, cx),
         );
@@ -210,6 +329,10 @@ impl<A: Actor + ?Sized> ActorRunLoopDispatchContext<A> for StandardDispatchConte
     fn self_ref(&self) -> &WeakActorHandle<A> {
         &self.self_ref
     }
+
+    fn defer_queue(&self) -> Option<&DeferQueue<A>> {
+        Some(&self.defer)
+    }
 }
 
 impl<A: Actor + ?Sized> Debug for StandardDispatchContext<A>
@@ -231,12 +354,13 @@ where
 /// [`standard_run_with`] (which the loop's
 /// [`SpawnableRunLoop`](crate::spawn::SpawnableRunLoop) delegates to).
 pub trait StandardLoop<A: Actor + ?Sized>: ActorRunLoop<A> + Sized {
-    /// Assemble the loop from the actor's lock strategy, shared state and weak
-    /// self-reference.
+    /// Assemble the loop from the actor's lock strategy, shared state, weak
+    /// self-reference and defer queue.
     fn build(
         lock_strategy: A::LockStrategy,
         shared: SharedActorState<A>,
         self_ref: WeakActorHandle<A>,
+        defer: DeferQueue<A>,
     ) -> Self;
 
     /// Drive the loop. This is the loop's whole identity - how it schedules the
@@ -288,6 +412,9 @@ pub async fn standard_run_with<A, L, I, M>(
     // Send` for the real locks, made explicit above. After the hook it moves
     // into its lock before the loop's first await; the driver it yields is the
     // named `A::EventDriver`, `Send` by the bound above.
+    // Created before the start hook so it can defer too; the loop picks the
+    // work up once it runs.
+    let defer = DeferQueue::new();
     let lock_strategy;
     let driver;
     {
@@ -299,7 +426,7 @@ pub async fn standard_run_with<A, L, I, M>(
         // yet behind its lock (plain `&mut`), and a waiter on `spawn_ready`
         // only observes `Running` once startup has completed.
         {
-            let cx = ActorContext::new(&shared, &self_ref);
+            let cx = ActorContext::new(&shared, &self_ref, Some(&defer));
             let start =
                 into_work::<<A::RunLoop as ActorRunLoop<A>>::WorkConverter, _>(actor.on_start(cx));
             let start_fut =
@@ -334,7 +461,7 @@ pub async fn standard_run_with<A, L, I, M>(
         lock_strategy = actor.into();
     }
 
-    L::build(lock_strategy, shared, self_ref)
+    L::build(lock_strategy, shared, self_ref, defer)
         .run(mailbox, driver)
         .await;
 }
