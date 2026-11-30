@@ -1,7 +1,7 @@
 use crate::actor::channel::DynActorChannel;
 use crate::actor::dispatch::ActorMessageDispatcher;
 use crate::actor::rtti::ActorRtti;
-use crate::actor::state::SharedActorState;
+use crate::actor::state::{ActorStatus, SharedActorState};
 use crate::actor::supervision::{ActorId, Subscription};
 use crate::actor::task::ActorTaskHandle;
 use crate::actor::{Actor, ActorRuntimeBinder};
@@ -12,7 +12,7 @@ pub(crate) struct ActorIdentity<A: Actor + ?Sized> {
     pub rtti: &'static ActorRtti,
     pub channel: A::Channel,
     pub binder: A::RuntimeBinder,
-    pub shared: SharedActorState<A>,
+    pub status: ActorStatus<A>,
 }
 
 impl<A: Actor + ?Sized> ActorIdentity<A> {
@@ -26,7 +26,7 @@ impl<A: Actor + ?Sized> ActorIdentity<A> {
             rtti: A::RTTI,
             channel,
             binder,
-            shared,
+            status: ActorStatus::new(shared),
         }
     }
 }
@@ -65,15 +65,15 @@ impl<A: Actor + ?Sized> AnyActorIdentity for ActorIdentity<A> {
     }
 
     fn task(&self) -> Option<&ActorTaskHandle> {
-        self.shared.task()
+        self.status.shared().task()
     }
 
     fn add_subscription(&self, subscription: Subscription) {
-        self.shared.add_subscription(subscription);
+        self.status.shared().add_subscription(subscription);
     }
 
     fn remove_subscriptions(&self, watcher: ActorId) {
-        self.shared.remove_subscriptions(watcher);
+        self.status.shared().remove_subscriptions(watcher);
     }
 }
 

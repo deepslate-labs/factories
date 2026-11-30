@@ -2,7 +2,7 @@
 //! manual failing through `#[context]`.
 
 use factories::actor::channel::ActorChannelSendable;
-use factories::actor::state::{LifecycleState, SharedActorState};
+use factories::actor::state::{ActorStatus, LifecycleState};
 use factories::actor::{Actor, ActorContext};
 use factories::runtime::lock::UnguardedLock;
 use factories::runtime::sequential_loop::SequentialRunLoop;
@@ -62,7 +62,7 @@ impl FragileConcurrent {
 // -- Tests ----------------------------------------------------------------------
 
 /// Wait until the actor's lifecycle reaches `Dead`.
-async fn wait_dead<A: Actor>(state: &SharedActorState<A>) {
+async fn wait_dead<A: Actor>(state: &ActorStatus<A>) {
     state.wait_for_terminal().await;
 }
 
@@ -84,7 +84,7 @@ async fn die_on_err_forwards_error_and_kills() {
             .expect("ask"),
         Ok(7)
     );
-    assert_eq!(handle.state().lifecycle(), LifecycleState::Running);
+    assert_eq!(handle.status().lifecycle(), LifecycleState::Running);
 
     // Failing ask: the asker still receives the error - the death is a side
     // effect, observable as lifecycle + actor error.
@@ -97,8 +97,8 @@ async fn die_on_err_forwards_error_and_kills() {
         Err(Boom(100))
     );
 
-    wait_dead(handle.state()).await;
-    assert_eq!(handle.state().failed_error(), Some(&Boom(100)));
+    wait_dead(handle.status()).await;
+    assert_eq!(handle.status().failed_error(), Some(&Boom(100)));
 }
 
 #[tokio::test]
@@ -127,8 +127,8 @@ async fn die_on_err_consume_closes_answer_and_kills() {
         "the answer channel must close when the death consumes the error"
     );
 
-    wait_dead(handle.state()).await;
-    assert_eq!(handle.state().failed_error(), Some(&Boom(100)));
+    wait_dead(handle.status()).await;
+    assert_eq!(handle.status().failed_error(), Some(&Boom(100)));
 }
 
 #[tokio::test]
@@ -142,8 +142,8 @@ async fn context_fail_kills_actor() {
 
     handle.tell(Poison).send().await.expect("tell");
 
-    wait_dead(handle.state()).await;
-    assert_eq!(handle.state().failed_error(), Some(&Boom(0)));
+    wait_dead(handle.status()).await;
+    assert_eq!(handle.status().failed_error(), Some(&Boom(0)));
 }
 
 #[tokio::test]
@@ -164,6 +164,6 @@ async fn die_on_err_on_concurrent_loop() {
         Err(Boom(100))
     );
 
-    wait_dead(handle.state()).await;
-    assert_eq!(handle.state().failed_error(), Some(&Boom(100)));
+    wait_dead(handle.status()).await;
+    assert_eq!(handle.status().failed_error(), Some(&Boom(100)));
 }

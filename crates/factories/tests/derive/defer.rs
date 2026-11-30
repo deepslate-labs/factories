@@ -158,7 +158,7 @@ macro_rules! scenarios {
                     .await
                     .expect("loader init is infallible");
                 // The start hook's deferred continuation.
-                let shared = handle.state().shared_data();
+                let shared = handle.status().shared_data();
                 eventually("on_start continuation", || {
                     shared.snapshot().contains(&"loaded:0".to_string())
                 })
@@ -170,7 +170,7 @@ macro_rules! scenarios {
             #[tokio::test]
             async fn continuation_comes_back_and_lock_is_released_meanwhile() {
                 let handle = spawn().await;
-                let shared = handle.state().shared_data();
+                let shared = handle.status().shared_data();
 
                 handle.load(7).await.expect("ask");
                 // The deferred work is parked on the gate, yet the actor serves
@@ -186,7 +186,7 @@ macro_rules! scenarios {
             #[tokio::test]
             async fn graceful_stop_waits_for_deferred_work() {
                 let handle = spawn().await;
-                let shared = handle.state().shared_data();
+                let shared = handle.status().shared_data();
 
                 handle.load(1).await.expect("ask");
                 handle.finish().await.expect("ask");
@@ -195,7 +195,7 @@ macro_rules! scenarios {
                 // the actor alive.
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 assert_eq!(
-                    handle.state().lifecycle(),
+                    handle.status().lifecycle(),
                     LifecycleState::Draining,
                     "still draining"
                 );
@@ -204,7 +204,7 @@ macro_rules! scenarios {
                 // Its continuation is still delivered - past the closed mailbox -
                 // before the stop hook runs.
                 shared.gate.notify_one();
-                handle.state().wait_for_terminal().await;
+                handle.status().wait_for_terminal().await;
                 assert_eq!(
                     shared.snapshot(),
                     ["load:1", "finish", "loaded:1", "stop:finished"]
@@ -214,7 +214,7 @@ macro_rules! scenarios {
             #[tokio::test]
             async fn dropping_all_handles_waits_for_deferred_work() {
                 let handle = spawn().await;
-                let state = handle.state().clone();
+                let state = handle.status().clone();
 
                 handle.fire().await.expect("ask");
                 drop(handle);
@@ -234,21 +234,21 @@ macro_rules! scenarios {
             #[tokio::test]
             async fn aborted_work_never_continues_and_does_not_block_stop() {
                 let handle = spawn().await;
-                let shared = handle.state().shared_data();
+                let shared = handle.status().shared_data();
 
                 handle.load(2).await.expect("ask");
                 handle.cancel().await.expect("ask");
                 handle.finish().await.expect("ask");
 
                 // No gate release: the aborted work must not hold the stop.
-                handle.state().wait_for_terminal().await;
+                handle.status().wait_for_terminal().await;
                 assert_eq!(shared.snapshot(), ["load:2", "finish", "stop:finished"]);
             }
 
             #[tokio::test]
             async fn abort_after_completion_still_suppresses_continuation() {
                 let handle = spawn().await;
-                let shared = handle.state().shared_data();
+                let shared = handle.status().shared_data();
 
                 // Released before the work even starts waiting: it completes on
                 // its first poll. The abort races the continuation's dispatch;
@@ -271,10 +271,10 @@ macro_rules! scenarios {
             #[tokio::test]
             async fn panicking_deferred_work_panics_the_actor() {
                 let handle = spawn().await;
-                let shared = handle.state().shared_data();
+                let shared = handle.status().shared_data();
 
                 handle.explode().await.expect("ask");
-                handle.state().wait_for_terminal().await;
+                handle.status().wait_for_terminal().await;
                 assert_eq!(shared.snapshot(), ["stop:panicked"]);
             }
         }

@@ -44,7 +44,7 @@ async fn births_and_deaths_are_captured() {
         .await
         .expect("infallible init");
 
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     drop(handle); // close the mailbox so the actor drains and stops
     state.wait_for_terminal().await;
 
@@ -124,8 +124,8 @@ async fn message_edges_and_causality_are_captured() {
         .await
         .expect("init");
 
-    let up_id = upstream.state().id();
-    let down_id = downstream.state().id();
+    let up_id = upstream.status().id();
+    let down_id = downstream.status().id();
 
     upstream.relay().await.expect("ask"); // external -> upstream; relay tells downstream.note()
     downstream.drain().await.expect("ask"); // FIFO: returns after downstream handled note()
@@ -204,7 +204,7 @@ async fn a_childs_spawn_records_its_parent() {
         .await
         .expect("init");
 
-    let root_id = root.state().id();
+    let root_id = root.status().id();
     root.sprout().await.expect("ask"); // spawn_ready inside awaited Running, so Spawned is recorded
 
     let events = sink.0.lock().expect("sink mutex");
@@ -243,7 +243,7 @@ async fn a_panicked_actor_emits_exactly_one_died() {
         .await
         .expect("init");
 
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     let _ = handle.boom().tell().await; // the handler panics -> the loop captures it
     state.wait_for_terminal().await;
 
@@ -323,7 +323,7 @@ async fn continuation_is_caused_by_the_deferring_message() {
         .expect("infallible init");
 
     handle.fetch().await.expect("ask");
-    handle.state().wait_for_terminal().await;
+    handle.status().wait_for_terminal().await;
 
     let events = sink.0.lock().expect("sink mutex");
     let message = |name: &str| {
@@ -366,7 +366,7 @@ async fn deferred_work_sends_on_behalf_of_the_deferring_message() {
         .expect("infallible init");
 
     handle.relay_later().await.expect("ask");
-    handle.state().wait_for_terminal().await;
+    handle.status().wait_for_terminal().await;
 
     let events = sink.0.lock().expect("sink mutex");
     let message = |name: &str| {

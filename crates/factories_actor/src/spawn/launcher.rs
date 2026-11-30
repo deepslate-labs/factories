@@ -107,8 +107,8 @@ where
         // promises `From`), and the conversion happens at the boundary.
         let handle = self.assemble(spawner, init);
 
-        match handle.state().wait_leave_starting().await {
-            LifecycleState::Dead => match handle.state().failed_error() {
+        match handle.status().wait_leave_starting().await {
+            LifecycleState::Dead => match handle.status().failed_error() {
                 Some(error) => Err(error.clone()),
                 None => Ok(handle.into()),
             },
@@ -139,12 +139,12 @@ where
         let fut = A::RunLoop::run_with(
             self.loop_config,
             init.into_init(),
-            shared,
+            shared.clone(),
             mailbox,
             handle.downgrade(),
         );
         let task = spawner.spawn(fut);
-        let _ = handle.state().attach_task(task);
+        let _ = shared.attach_task(task);
 
         handle
     }

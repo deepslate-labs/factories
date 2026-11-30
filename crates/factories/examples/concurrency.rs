@@ -97,7 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("8 lookups returned {values:?} in {elapsed:?}");
 
     // The proof: how many lookups were ever in flight at once?
-    let peak = cache.state().shared_data().peak.load(Ordering::Acquire);
+    let peak = cache.status().shared_data().peak.load(Ordering::Acquire);
     println!("peak concurrent lookups: {peak}");
 
     // Each lookup sleeps 50ms. Serially that's ~400ms; overlapped it's ~50ms.

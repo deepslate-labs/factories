@@ -81,7 +81,7 @@ async fn inheritable_extensions_flow_to_a_child_but_locals_do_not() {
     // A child seeded from the parent's set - exactly what `ctx.launcher()` sugar
     // would expand to (`inherit_from(self.extensions())`).
     let child = ActorLauncher::default()
-        .inherit_from(parent.state().extensions())
+        .inherit_from(parent.status().extensions())
         .spawn_ready(&spawner, Tagged)
         .await
         .expect("infallible init");
@@ -110,7 +110,7 @@ async fn an_explicit_extension_overrides_an_inherited_one_either_order() {
 
     // Inherit, then override.
     let inherit_then_set = ActorLauncher::default()
-        .inherit_from(parent.state().extensions())
+        .inherit_from(parent.status().extensions())
         .with_extension(SHARED_TAG, 99)
         .spawn_ready(&spawner, Tagged)
         .await
@@ -119,7 +119,7 @@ async fn an_explicit_extension_overrides_an_inherited_one_either_order() {
     // Override, then inherit - the explicit value still wins (order-independent).
     let set_then_inherit = ActorLauncher::default()
         .with_extension(SHARED_TAG, 99)
-        .inherit_from(parent.state().extensions())
+        .inherit_from(parent.status().extensions())
         .spawn_ready(&spawner, Tagged)
         .await
         .expect("infallible init");

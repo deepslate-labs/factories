@@ -102,7 +102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // kind: Finished }` is pushed into the supervisor's mailbox. We grab the
     // shared lifecycle state first so we can await the child reaching its
     // terminal state without holding it alive.
-    let task_state = task.state().clone();
+    let task_state = task.status().clone();
     drop(task);
     task_state.wait_for_terminal().await;
     println!("[main] task dropped; it has reached its terminal state");

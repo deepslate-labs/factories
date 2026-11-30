@@ -249,7 +249,7 @@ async fn lifecycle_emits_hook_spans_and_events() {
         .expect("init");
 
     // Drive the actor to a clean termination so the stop hook + stopped event fire.
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     drop(handle);
     state.wait_for_terminal().await;
 
@@ -329,7 +329,7 @@ async fn terminated_delivery_emits_event() {
 
     watcher.watch(&watched, 1);
 
-    let watched_state = watched.state().clone();
+    let watched_state = watched.status().clone();
     drop(watched);
     watched_state.wait_for_terminal().await;
 
@@ -390,9 +390,9 @@ async fn failing_handler_span_records_error_type() {
         .spawn_ready(&spawner, Fragile)
         .await
         .expect("init");
-    let id = handle.state().id().as_usize().to_string();
+    let id = handle.status().id().as_usize().to_string();
 
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     handle.ask(Detonate).exchange().await.expect("ask");
     state.wait_for_terminal().await;
 
@@ -428,7 +428,7 @@ async fn successful_handler_span_has_no_error() {
         .spawn_ready(&spawner, Pinged)
         .await
         .expect("init");
-    let id = handle.state().id().as_usize().to_string();
+    let id = handle.status().id().as_usize().to_string();
 
     handle.ask(Ping).exchange().await.expect("ask");
 
@@ -489,7 +489,7 @@ async fn panicking_handler_emits_panicked_stopped_event() {
         .await
         .expect("init");
 
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     handle.tell(Boom).send().await.expect("tell");
 
     // The handler panic is captured; the loop runs the stop path and emits the
@@ -541,7 +541,7 @@ async fn panicking_stop_hook_emits_error_event_with_message() {
         .await
         .expect("init");
 
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     drop(handle);
     state.wait_for_terminal().await;
 
@@ -569,7 +569,7 @@ async fn message_handler_span_carries_actor_and_message_fields() {
         .spawn_ready(&spawner, Pinged)
         .await
         .expect("init");
-    let id = handle.state().id().as_usize().to_string();
+    let id = handle.status().id().as_usize().to_string();
 
     handle.ask(Ping).exchange().await.expect("ask");
 
@@ -688,7 +688,7 @@ async fn deferred_work_runs_under_a_child_of_the_deferring_span() {
         .await
         .expect("init");
     // Graceful: the stop waits for the deferred work.
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     drop(handle);
     state.wait_for_terminal().await;
 

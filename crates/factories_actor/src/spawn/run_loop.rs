@@ -15,8 +15,14 @@ use crate::actor::{Actor, ActorInit, ActorRunLoop};
 /// - hold a [`SharedActorState::dead_on_drop`] guard for the entire future, and
 /// - call [`SharedActorState::transition_running`] after successful init, or
 ///   [`SharedActorState::record_failure`] (before returning) on init failure,
+/// - end a started actor through
+///   [`loop_support::run_stop_hook`](crate::runtime::loop_support::run_stop_hook)
+///   (or drive [`Actor::on_stop`](crate::actor::Actor::on_stop) itself and call
+///   [`loop_support::finish`](crate::runtime::loop_support::finish)) before the
+///   guard drops,
 ///
-/// so the lifecycle is reliable for `spawn_ready` and death observers.
+/// so the lifecycle is reliable for `spawn_ready` and death observers. Without
+/// the terminal path the guard can only report the actor as aborted.
 pub trait SpawnableRunLoop<A>: ActorRunLoop<A>
 where
     A: Actor<RunLoop = Self> + ?Sized,

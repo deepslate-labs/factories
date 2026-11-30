@@ -9,7 +9,9 @@
 //! message, so the locking model is untouched.
 
 use crate::actor::dispatch::{DispatchedActorMessage, DispatchedActorMessageContext};
+use crate::actor::extension::ExtensionSet;
 use crate::actor::state::SharedActorState;
+use crate::actor::supervision::ActorId;
 use crate::actor::{Actor, MessageHandler};
 use crate::message::Message;
 use crate::message::channel::AnswerSender;
@@ -159,11 +161,6 @@ impl<'a, A: Actor + ?Sized> EventContext<'a, A> {
         self.lock_strategy.acquire_shared()
     }
 
-    /// The actor's shared state (lifecycle, failure).
-    pub fn state(&self) -> &'a SharedActorState<A> {
-        self.shared
-    }
-
     /// Whether a handler or hook asked the actor to finish
     /// ([`ActorContext::stop`](crate::actor::ActorContext::stop)).
     ///
@@ -174,6 +171,16 @@ impl<'a, A: Actor + ?Sized> EventContext<'a, A> {
     /// this request when implementing a custom [`EventDriver`].
     pub fn should_stop(&self) -> bool {
         self.shared.should_stop()
+    }
+
+    /// This actor's process-unique, never-reused identity.
+    pub fn id(&self) -> ActorId {
+        self.shared.id()
+    }
+
+    /// The set of type-erased extensions injected at spawn.
+    pub fn extensions(&self) -> &'a ExtensionSet {
+        self.shared.extensions()
     }
 
     /// The actor's lock-free shared data

@@ -205,7 +205,7 @@ async fn spawn_ready_ok() {
         .await
         .expect("init must succeed");
 
-    assert_eq!(handle.state().lifecycle(), LifecycleState::Running);
+    assert_eq!(handle.status().lifecycle(), LifecycleState::Running);
 }
 
 #[tokio::test]
@@ -264,14 +264,14 @@ async fn sends_after_init_failure_report_dead() {
     // Wait until the failed init has marked the actor dead. The mailbox is
     // dropped before the dead-on-drop guard fires, so `Dead` implies closed.
     assert_eq!(
-        handle.state().wait_leave_starting().await,
+        handle.status().wait_leave_starting().await,
         LifecycleState::Dead
     );
 
     // The recorded termination reason carries the init failure.
     assert!(
         matches!(
-            handle.state().termination_reason(),
+            handle.status().termination_reason(),
             Some(TerminationReason::Failed(InitError))
         ),
         "init failure records Failed(InitError)"
@@ -438,14 +438,14 @@ async fn layer0_hand_assembly_matches_builder_behavior() {
             greeting: "Moin".into(),
             fail: false,
         },
-        shared,
+        shared.clone(),
         mailbox,
         handle.downgrade(),
     );
 
     // Step 5: spawn + attach the task
     let task = spawner.spawn(fut);
-    let _ = handle.state().attach_task(task);
+    let _ = shared.attach_task(task);
 
     let reply = handle
         .ask(Greet {
@@ -469,6 +469,7 @@ mod custom_loop_scenario {
     use super::*;
     use factories_actor::actor::ActorRunLoopDispatchContext;
     use factories_actor::actor::work::SendFutureConverter;
+    use factories_actor::runtime::loop_support;
 
     struct Counter {
         count: u32,
@@ -583,6 +584,14 @@ mod custom_loop_scenario {
             // and genuinely `Send` (no reclaim). Drive it to completion.
             work.await;
         }
+
+        // Quiesced: reclaim the actor and take the public terminal path.
+        let SequentialDispatchContext {
+            lock,
+            shared,
+            self_ref,
+        } = ctx;
+        loop_support::run_stop_hook(lock.into_inner(), &shared, &self_ref).await;
     }
 
     #[tokio::test]
@@ -605,10 +614,20 @@ mod custom_loop_scenario {
             loop_shared.transition_running();
             drive_counter(Counter { count: 0 }, loop_shared.clone(), self_ref, mailbox).await;
         });
-        let _ = handle.state().attach_task(task);
+        let _ = shared.attach_task(task);
 
         assert_eq!(handle.ask(Increment).exchange().await.expect("ask"), 1);
         assert_eq!(handle.ask(Increment).exchange().await.expect("ask"), 2);
+
+        // Dropping the last handle ends the mailbox; the loop's terminal path
+        // records a clean finish (the drop guard alone would say `Aborted`).
+        let status = handle.status().clone();
+        drop(handle);
+        status.wait_for_terminal().await;
+        assert!(matches!(
+            status.termination_reason(),
+            Some(TerminationReason::Finished)
+        ));
     }
 }
 
@@ -697,7 +716,7 @@ async fn watcher_receives_terminated_on_clean_finish() {
 
     // Drop the watched's last handle: it drains, finishes, and pushes a
     // `Terminated` into the supervisor's mailbox.
-    let watched_state = watched.state().clone();
+    let watched_state = watched.status().clone();
     drop(watched);
     watched_state.wait_for_terminal().await;
 
@@ -764,7 +783,7 @@ async fn watcher_receives_terminated_on_failure() {
     watcher.watch(&watched, 7);
 
     // Failing the actor drives it to `Dead` even while a handle is held.
-    let watched_state = watched.state().clone();
+    let watched_state = watched.status().clone();
     watched.tell(Detonate).send().await.expect("tell");
     watched_state.wait_for_terminal().await;
 
@@ -826,7 +845,7 @@ async fn watcher_receives_terminated_on_panic() {
 
     // The handler panic is captured by the loop, which records `Panicked` and
     // shuts down through the regular stop path.
-    let watched_state = watched.state().clone();
+    let watched_state = watched.status().clone();
     watched.tell(Boom).send().await.expect("tell");
     watched_state.wait_for_terminal().await;
 
@@ -927,7 +946,7 @@ async fn unwatch_stops_delivery() {
     watcher.watch(&watched, 1);
     watcher.unwatch(&watched);
 
-    let watched_state = watched.state().clone();
+    let watched_state = watched.status().clone();
     drop(watched);
     watched_state.wait_for_terminal().await;
 
@@ -980,7 +999,7 @@ async fn ctx_watch_registers_from_handler() {
         .await
         .expect("watch-it ask");
 
-    let watched_state = watched.state().clone();
+    let watched_state = watched.status().clone();
     drop(watched);
     watched_state.wait_for_terminal().await;
 
@@ -1005,7 +1024,7 @@ async fn lifecycle_dead_after_handle_dropped() {
         .await
         .expect("init");
 
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     drop(handle);
 
     // Dropping the last handle drops the channel senders, the mailbox closes,
@@ -1131,7 +1150,7 @@ async fn weak_handle_upgrades_while_alive_and_fails_after_death() {
 
     // Dropping the last strong handle closes the mailbox; the actor dies and the
     // identity's strong count hits zero, so the weak handle no longer upgrades.
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     drop(handle);
     state.wait_for_terminal().await;
 
@@ -1374,8 +1393,8 @@ async fn panicking_handler_runs_stop_hook_with_panicked_reason() {
         .await
         .expect("hooked init is infallible");
 
-    let log = handle.state().shared_data().clone();
-    let state = handle.state().clone();
+    let log = handle.status().shared_data().clone();
+    let state = handle.status().clone();
 
     handle.tell(Explode).send().await.expect("tell");
     state.wait_for_terminal().await;
@@ -1420,7 +1439,7 @@ async fn recorded_failure_wins_over_later_panic() {
         .await
         .expect("fragile init is infallible");
 
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     handle.tell(FailThenPanic).send().await.expect("tell");
     state.wait_for_terminal().await;
 
@@ -1480,7 +1499,7 @@ async fn panicking_stop_hook_claims_the_outcome_on_a_clean_drain() {
 
     // Drop the last handle: the loop drains cleanly, then the stop hook
     // panics. The panic - not the drain - is the actor's outcome.
-    let watched_state = watched.state().clone();
+    let watched_state = watched.status().clone();
     drop(watched);
     watched_state.wait_for_terminal().await;
 
@@ -1548,7 +1567,7 @@ async fn recorded_failure_survives_stop_hook_panic() {
         .await
         .expect("init is infallible");
 
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     handle.tell(FailMe).send().await.expect("tell");
     state.wait_for_terminal().await;
 
@@ -1622,8 +1641,8 @@ async fn panicking_event_driver_runs_stop_hook_with_panicked_reason() {
         .await
         .expect("init is infallible");
 
-    let log = handle.state().shared_data().clone();
-    let state = handle.state().clone();
+    let log = handle.status().shared_data().clone();
+    let state = handle.status().clone();
     state.wait_for_terminal().await;
 
     assert_eq!(
@@ -1686,7 +1705,7 @@ async fn panicking_start_hook_records_panic_without_stop_hook() {
         .await
         .expect("a panicked start is not a typed init error");
 
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     state.wait_for_terminal().await;
 
     match state.termination_reason() {
@@ -1799,8 +1818,8 @@ mod concurrent_panic {
             .await
             .expect("init is infallible");
 
-        let log = handle.state().shared_data().clone();
-        let state = handle.state().clone();
+        let log = handle.status().shared_data().clone();
+        let state = handle.status().clone();
 
         let (release, parked) = tokio::sync::oneshot::channel();
         let (probe_tx, probe_rx) = tokio::sync::oneshot::channel();
@@ -1849,7 +1868,7 @@ async fn lifecycle_hooks_run_in_order() {
 
     // `on_start` ran before `Running` was observable, so `spawn_ready` already
     // sees it.
-    let log = handle.state().shared_data().clone();
+    let log = handle.status().shared_data().clone();
     assert_eq!(log.snapshot(), ["start"], "on_start runs before Running");
 
     handle.ask(Ping).exchange().await.expect("ask");
@@ -1857,7 +1876,7 @@ async fn lifecycle_hooks_run_in_order() {
 
     // Drop the last handle: the mailbox closes, the loop drains and runs the stop
     // hook before the actor dies.
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     drop(handle);
 
     state.wait_for_terminal().await;
@@ -1992,7 +2011,7 @@ async fn stop_request_serves_the_backlog_then_finishes() {
         .spawn_ready(&spawner, Finisher)
         .await
         .expect("finisher init is infallible");
-    let shared = handle.state().clone();
+    let shared = handle.status().clone();
 
     // Park the loop in `Gate`, then queue the stop request with work behind it.
     handle.tell(Gate).send().await.expect("tell");
@@ -2045,7 +2064,7 @@ async fn watcher_sees_finished_after_a_requested_stop() {
 
     watcher.watch(&watched, 7);
     watched.ask(Finish).exchange().await.expect("ask");
-    watched.state().wait_for_terminal().await;
+    watched.status().wait_for_terminal().await;
 
     let deaths = watcher.ask(GetDeaths).exchange().await.expect("ask");
     assert_eq!(deaths, vec![(7, TerminationKind::Finished)]);
@@ -2105,14 +2124,14 @@ async fn stop_from_on_start_finishes_without_failing() {
         .expect("a stop requested at startup is not a failure");
 
     // The handle stays alive: the stop request alone ends the actor.
-    handle.state().wait_for_terminal().await;
+    handle.status().wait_for_terminal().await;
 
     assert_eq!(
-        handle.state().shared_data().snapshot(),
+        handle.status().shared_data().snapshot(),
         ["start", "stop:finished"]
     );
     assert!(matches!(
-        handle.state().termination_reason(),
+        handle.status().termination_reason(),
         Some(TerminationReason::Finished)
     ));
 }
@@ -2195,7 +2214,7 @@ async fn concurrent_loop_completes_in_flight_work_after_a_stop_request() {
         .spawn_ready(&spawner, Parallel)
         .await
         .expect("parallel init is infallible");
-    let shared = handle.state().clone();
+    let shared = handle.status().clone();
 
     // `Slow` parks on the gate under a shared guard; the stop request runs
     // beside it.
@@ -2324,7 +2343,7 @@ async fn custom_driver_stops_through_standard_mailbox_poll() {
         .spawn_ready(&spawner, Pulsar)
         .await
         .expect("pulsar init is infallible");
-    let shared = handle.state().clone();
+    let shared = handle.status().clone();
 
     // Let the timer source prove it is alive first.
     tokio::time::timeout(core::time::Duration::from_secs(5), async {

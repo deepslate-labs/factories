@@ -6,7 +6,7 @@ use crate::actor::channel::{
 use crate::actor::dispatch::{DispatchedActorMessage, DispatchedActorMessageContext};
 use crate::actor::identity::{ActorIdentity, AnyActorIdentity};
 use crate::actor::rtti::ActorRtti;
-use crate::actor::state::SharedActorState;
+use crate::actor::state::{ActorStatus, SharedActorState};
 use crate::actor::supervision::{ActorId, Subscription, Terminated, WatchDeliveryPolicy};
 use crate::actor::task::ActorTaskHandle;
 use crate::actor::{Actor, MessageHandler};
@@ -52,9 +52,13 @@ impl<A: Actor + ?Sized> TypedActorHandle<A> {
         Self(Arc::new(ActorIdentity::new(channel, binder, shared)))
     }
 
-    /// Access the shared state of this actor (lifecycle, failure error, task).
-    pub fn state(&self) -> &SharedActorState<A> {
-        &self.0.shared
+    /// Observe this actor's lifecycle and outcome.
+    ///
+    /// Clone the [`ActorStatus`] to keep observing after the handle is gone
+    /// (e.g. drop the last handle, then await
+    /// [`wait_for_terminal`](ActorStatus::wait_for_terminal)).
+    pub fn status(&self) -> &ActorStatus<A> {
+        &self.0.status
     }
 
     /// Downgrade to a non-owning [`WeakActorHandle`].
@@ -99,7 +103,7 @@ impl<A: Actor + ?Sized> TypedActorHandle<A> {
     {
         register_watch::<A>(
             self.downgrade().erase(),
-            self.state().id(),
+            self.status().id(),
             watched,
             tag,
             delivery_policy,
@@ -109,7 +113,7 @@ impl<A: Actor + ?Sized> TypedActorHandle<A> {
     /// Stop watching `watched`: remove every subscription this actor registered
     /// on it. Idempotent; a no-op if not watching (or already fired).
     pub fn unwatch(&self, watched: &impl ActorHandle) {
-        unregister_watch(self.state().id(), watched);
+        unregister_watch(self.status().id(), watched);
     }
 
     /// Type erase the actor handle into an untyped local handle.

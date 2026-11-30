@@ -246,8 +246,7 @@ impl<A: Actor + ?Sized> StandardDispatchContext<A> {
     ///
     /// Called once the loop has quiesced (no more dispatches in flight), so the
     /// context is the actor's sole owner and can reclaim it by value from the
-    /// lock. The stop reason handed to the hook is derived from the recorded
-    /// outcome (a failure or captured panic), defaulting to a clean finish.
+    /// lock, then hand it to the free [`run_stop_hook`].
     pub async fn run_stop_hook(self)
     where
         A: Sized + Send,
@@ -262,59 +261,86 @@ impl<A: Actor + ?Sized> StandardDispatchContext<A> {
             defer: _,
         } = self;
 
-        // Observable transition; a no-op if the actor never reached `Running`.
-        shared.transition_stopping();
-
-        let reason = match shared.termination_reason() {
-            Some(TerminationReason::Failed(error)) => StopReason::Failed(error),
-            Some(TerminationReason::Panicked(panic)) => StopReason::Panicked(panic),
-            _ => StopReason::Finished,
-        };
-        let id = shared.id();
-
-        // Sole owner now: reclaim the actor by value for the by-value stop hook,
-        // erase its work through the loop's converter, and drive it.
-        let actor = lock_strategy.into_inner();
-        let cx = ActorContext::new(&shared, &self_ref, None);
-        let stop = into_work::<<A::RunLoop as ActorRunLoop<A>>::WorkConverter, _>(
-            actor.on_stop(reason, cx),
-        );
-        let stop_fut =
-            <<A::RunLoop as ActorRunLoop<A>>::WorkConverter as FutureWorkConverter>::into_future(
-                stop,
-            );
-        if let Err(panic) =
-            capture_unwind(crate::obs::run_on_stop(A::RTTI.name(), id, stop_fut)).await
-        {
-            crate::obs::stop_hook_panicked(A::RTTI.name(), id, &panic);
-            // First outcome wins: on the clean path this records the hook's
-            // panic; after a failure or handler panic the primary reason is
-            // kept (the event above still surfaces the hook's panic).
-            shared.record_panic(panic);
-        }
-
-        // The outcome is final now that the hook has run: a clean stop records
-        // `Finished` (a no-op if the hook's panic - or an earlier outcome -
-        // already took the cell).
-        shared.mark_finished();
-
-        let (outcome, failed) = match shared.termination_reason() {
-            Some(TerminationReason::Failed(_)) => ("failed", true),
-            Some(TerminationReason::Panicked(_)) => ("panicked", true),
-            // `mark_finished` above guarantees a recorded reason, and `Aborted`
-            // cannot be recorded while the loop still runs.
-            _ => ("finished", false),
-        };
-        crate::obs::actor_stopped(A::RTTI.name(), id, outcome, failed);
-        #[cfg(feature = "capture")]
-        crate::capture::record_died(&shared);
-
-        // Push termination signals to watchers on the async path, awaiting
-        // mailbox room so none are dropped. Drains the set, so the drop guard's
-        // non-awaiting fallback is a no-op for this (clean / failed / captured
-        // panic) path.
-        shared.notify_subscribers().await;
+        // Sole owner now: reclaim the actor by value for the by-value stop hook.
+        run_stop_hook(lock_strategy.into_inner(), &shared, &self_ref).await;
     }
+}
+
+/// Stop an actor the loop has reclaimed by value: run its stop hook, then
+/// [`finish`] the actor.
+///
+/// The terminal path of every loop, for loops that own their actor directly
+/// rather than through a [`StandardDispatchContext`] (which does this in
+/// [`run_stop_hook`](StandardDispatchContext::run_stop_hook)). Call it once
+/// the loop has quiesced - no dispatch in flight - while still holding the
+/// [`dead_on_drop`](SharedActorState::dead_on_drop) guard; drop the guard
+/// afterwards to announce `Dead`.
+///
+/// The stop reason handed to the hook is derived from the recorded outcome (a
+/// failure or captured panic), defaulting to a clean finish. A panic in the
+/// hook is captured and recorded if no earlier outcome took the cell.
+pub async fn run_stop_hook<A>(actor: A, shared: &SharedActorState<A>, self_ref: &WeakActorHandle<A>)
+where
+    A: Actor + Send,
+    <A::RunLoop as ActorRunLoop<A>>::WorkConverter: FutureWorkConverter,
+{
+    // Observable transition; a no-op if the actor never reached `Running`.
+    shared.transition_stopping();
+
+    let reason = match shared.termination_reason() {
+        Some(TerminationReason::Failed(error)) => StopReason::Failed(error),
+        Some(TerminationReason::Panicked(panic)) => StopReason::Panicked(panic),
+        _ => StopReason::Finished,
+    };
+    let id = shared.id();
+
+    // Erase the hook's work through the loop's converter, and drive it.
+    let cx = ActorContext::new(shared, self_ref, None);
+    let stop =
+        into_work::<<A::RunLoop as ActorRunLoop<A>>::WorkConverter, _>(actor.on_stop(reason, cx));
+    let stop_fut =
+        <<A::RunLoop as ActorRunLoop<A>>::WorkConverter as FutureWorkConverter>::into_future(stop);
+    if let Err(panic) = capture_unwind(crate::obs::run_on_stop(A::RTTI.name(), id, stop_fut)).await
+    {
+        crate::obs::stop_hook_panicked(A::RTTI.name(), id, &panic);
+        // First outcome wins: on the clean path this records the hook's
+        // panic; after a failure or handler panic the primary reason is
+        // kept (the event above still surfaces the hook's panic).
+        shared.record_panic(panic);
+    }
+
+    finish(shared).await;
+}
+
+/// Finalize a stopped actor: record its outcome, report it and notify its
+/// watchers.
+///
+/// The part of the terminal path after the stop hook, for loops that drive
+/// [`Actor::on_stop`] themselves (e.g. through their own work converter);
+/// [`run_stop_hook`] calls it for everyone else. Call it after the hook ran
+/// (or panicked, with the panic recorded) and before dropping the
+/// [`dead_on_drop`](SharedActorState::dead_on_drop) guard.
+///
+/// A clean stop records [`Finished`](TerminationReason::Finished) (a no-op if
+/// a failure or panic already took the cell). Termination signals are pushed
+/// to watchers awaiting mailbox room, so none are dropped; the guard's
+/// non-awaiting fallback only covers aborts.
+pub async fn finish<A: Actor + ?Sized>(shared: &SharedActorState<A>) {
+    shared.mark_finished();
+
+    let (outcome, failed) = match shared.termination_reason() {
+        Some(TerminationReason::Failed(_)) => ("failed", true),
+        Some(TerminationReason::Panicked(_)) => ("panicked", true),
+        // `mark_finished` above guarantees a recorded reason, and `Aborted`
+        // is only recorded by the drop guard, after this.
+        _ => ("finished", false),
+    };
+    crate::obs::actor_stopped(A::RTTI.name(), shared.id(), outcome, failed);
+    #[cfg(feature = "capture")]
+    crate::capture::record_died(shared);
+
+    // Drains the subscription set, so the drop guard's fallback is a no-op.
+    shared.notify_subscribers().await;
 }
 
 impl<A: Actor + ?Sized> ActorRunLoopDispatchContext<A> for StandardDispatchContext<A> {

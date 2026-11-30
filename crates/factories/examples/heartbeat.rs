@@ -112,7 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Capture the shared state so we can wait for the actor to actually wind
     // down, then drop the last handle: with no senders left the mailbox closes,
     // the loop drains, and `on_stop` runs with `StopReason::Finished`.
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     drop(handle);
     state.wait_for_terminal().await;
 
