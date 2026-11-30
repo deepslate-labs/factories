@@ -388,7 +388,11 @@ async fn deferred_work_sends_on_behalf_of_the_deferring_message() {
 
     let (relay_id, ..) = message("RelayLater");
     let (_, from, to, caused_by) = message("Relayed");
-    assert_eq!(from, Some(to), "sent by the deferring actor, not from outside");
+    assert_eq!(
+        from,
+        Some(to),
+        "sent by the deferring actor, not from outside"
+    );
     assert_eq!(
         caused_by,
         Some(relay_id),

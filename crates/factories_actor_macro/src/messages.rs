@@ -583,6 +583,20 @@ fn expand_handler(
     markers: &[Attribute],
     krate: &TokenStream,
 ) -> Option<HandlerExpansion> {
+    // The generated dispatch body's own locals. Mixed-site hygiene keeps them
+    // apart from the handler's parameters: a field named `answer` (or `guard`,
+    // `ctx`, ...) stays the field - it can neither shadow nor be shadowed by
+    // these.
+    let local = |name: &str| Ident::new(name, Span::mixed_site());
+    let guard_local = local("guard");
+    let ctx_local = local("ctx");
+    let answer_local = local("answer");
+    let message_local = local("message");
+    let envelope_local = local("envelope");
+    let actor_context_local = local("actor_context");
+    let result_local = local("result");
+    let error_local = local("error");
+
     let mut config = HandlerConfig::default();
     for attr in markers {
         // Bare `#[handler]` has no keys to parse.
@@ -880,7 +894,7 @@ fn expand_handler(
             let destructure = if field_idents.is_empty() {
                 TokenStream::new()
             } else {
-                quote! { let #path { #(#field_idents,)* .. } = message; }
+                quote! { let #path { #(#field_idents,)* .. } = #message_local; }
             };
 
             (existing.to_token_stream(), TokenStream::new(), destructure)
@@ -903,7 +917,7 @@ fn expand_handler(
             let destructure = if field_idents.is_empty() {
                 TokenStream::new()
             } else {
-                quote! { let #message_ident { #(#field_idents),* } = message; }
+                quote! { let #message_ident { #(#field_idents),* } = #message_local; }
             };
 
             (
@@ -928,26 +942,26 @@ fn expand_handler(
     };
 
     let guard = if exclusive {
-        quote!(mut guard)
+        quote!(mut #guard_local)
     } else {
-        quote!(guard)
+        quote!(#guard_local)
     };
 
     let fn_ident = &signature.ident;
     let maybe_await = signature.asyncness.map(|_| quote!(.await));
     let arguments = bindings.iter().map(|binding| match binding {
         ParamBinding::Field(ident, _) => ident.to_token_stream(),
-        ParamBinding::Answer => quote!(answer),
-        ParamBinding::Message => quote!(message),
-        ParamBinding::Envelope => quote!(envelope),
-        ParamBinding::Context => quote!(actor_context),
+        ParamBinding::Answer => answer_local.to_token_stream(),
+        ParamBinding::Message => message_local.to_token_stream(),
+        ParamBinding::Envelope => envelope_local.to_token_stream(),
+        ParamBinding::Context => actor_context_local.to_token_stream(),
     });
-    let call = quote!(guard.#fn_ident(#(#arguments),*)#maybe_await);
+    let call = quote!(#guard_local.#fn_ident(#(#arguments),*)#maybe_await);
 
     // The actor context borrows the run loop's state, not the handler
     // context - grabbed before the handler context is decomposed.
     let context_prologue = if context_param.is_some() || config.die_on_err.is_some() {
-        quote!(let actor_context = ctx.actor_context();)
+        quote!(let #actor_context_local = #ctx_local.actor_context();)
     } else {
         TokenStream::new()
     };
@@ -962,9 +976,9 @@ fn expand_handler(
         // boundary before an envelope ever reaches a handler.
         quote! {
             #context_prologue
-            let (#guard, envelope) = ctx.into_parts_with_envelope();
-            let envelope = match #krate::message::envelope::SendableEnvelope::try_from_envelope(envelope) {
-                ::core::result::Result::Ok(envelope) => envelope,
+            let (#guard, #envelope_local) = #ctx_local.into_parts_with_envelope();
+            let #envelope_local = match #krate::message::envelope::SendableEnvelope::try_from_envelope(#envelope_local) {
+                ::core::result::Result::Ok(#envelope_local) => #envelope_local,
                 ::core::result::Result::Err(_) => ::core::unreachable!(
                     "#[envelope] handlers receive a SendableEnvelope, but the dispatched envelope is not sendable"
                 ),
@@ -975,13 +989,13 @@ fn expand_handler(
         let message_binding = if destructure.is_empty() && message_param.is_none() {
             quote!(_)
         } else {
-            quote!(message)
+            quote!(#message_local)
         };
 
         if manual_answer {
             quote! {
                 #context_prologue
-                let (#guard, #message_binding, answer) = ctx.into_parts();
+                let (#guard, #message_binding, #answer_local) = #ctx_local.into_parts();
                 #destructure
                 #call;
             }
@@ -990,42 +1004,42 @@ fn expand_handler(
                 // The full result stays the answer; the error is *also*
                 // cloned into the actor's death.
                 Some((DieMode::Forward, _)) => quote! {
-                    let result = #call;
-                    if let ::core::result::Result::Err(error) =
-                        #krate::runtime::result::ResultLike::as_result(&result)
+                    let #result_local = #call;
+                    if let ::core::result::Result::Err(#error_local) =
+                        #krate::runtime::result::ResultLike::as_result(&#result_local)
                     {
-                        actor_context.fail(::core::convert::Into::into(
-                            ::core::clone::Clone::clone(error),
+                        #actor_context_local.fail(::core::convert::Into::into(
+                            ::core::clone::Clone::clone(#error_local),
                         ));
                     }
-                    if let Some(answer) = answer {
-                        let _ = answer.send(result);
+                    if let Some(#answer_local) = #answer_local {
+                        let _ = #answer_local.send(#result_local);
                     }
                 },
                 // The death consumes the error; the answer is the Ok part.
                 Some((DieMode::Consume, _)) => quote! {
                     match #krate::runtime::result::ResultLike::into_result(#call) {
-                        ::core::result::Result::Ok(value) => {
-                            if let Some(answer) = answer {
-                                let _ = answer.send(value);
+                        ::core::result::Result::Ok(#result_local) => {
+                            if let Some(#answer_local) = #answer_local {
+                                let _ = #answer_local.send(#result_local);
                             }
                         }
-                        ::core::result::Result::Err(error) => {
-                            actor_context.fail(::core::convert::Into::into(error));
+                        ::core::result::Result::Err(#error_local) => {
+                            #actor_context_local.fail(::core::convert::Into::into(#error_local));
                         }
                     }
                 },
                 None => quote! {
-                    let result = #call;
-                    if let Some(answer) = answer {
-                        let _ = answer.send(result);
+                    let #result_local = #call;
+                    if let Some(#answer_local) = #answer_local {
+                        let _ = #answer_local.send(#result_local);
                     }
                 },
             };
 
             quote! {
                 #context_prologue
-                let (#guard, #message_binding, answer) = ctx.into_parts();
+                let (#guard, #message_binding, #answer_local) = #ctx_local.into_parts();
                 #destructure
                 #complete
             }
@@ -1045,7 +1059,7 @@ fn expand_handler(
             impl MessageHandler<#message_ty> for #self_ty {
                 type AccessMode = #access;
 
-                async fn handle(ctx) { #body }
+                async fn handle(#ctx_local) { #body }
             }
         }
 
