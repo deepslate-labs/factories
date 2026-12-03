@@ -78,11 +78,12 @@ impl Continuation {
         self,
         origin: SendOrigin,
     ) -> DispatchedActorMessage {
-        assert!(
-            core::ptr::eq(self.actor, A::RTTI),
+        assert_eq!(
+            self.actor,
+            A::RTTI,
             "continuation built for `{}` dispatched onto `{}`",
             self.actor.name(),
-            A::RTTI.name(),
+            A::RTTI.name()
         );
 
         // SAFETY: `of` paired the envelope with `A`'s static dispatcher for its

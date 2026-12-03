@@ -180,6 +180,12 @@ pub struct SendSyncRtti {
 }
 
 impl SendSyncRtti {
+    /// The RTTI of a type that is known to be both `Send` and `Sync`.
+    pub const SEND_SYNC: Self = Self::new(
+        AutorefSpecialized::new(|| true),
+        AutorefSpecialized::new(|| true),
+    );
+
     /// Create the sync/sync information.
     pub const fn new(send: AutorefSpecialized<bool>, sync: AutorefSpecialized<bool>) -> Self {
         Self { send, sync }

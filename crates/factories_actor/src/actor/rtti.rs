@@ -15,10 +15,15 @@ pub struct ActorRtti {
 }
 
 impl ActorRtti {
-    /// Create a new actor RTTI.
+    /// Creates the RTTI of the actor type `T`.
+    ///
+    /// Two values compare equal if they were created for the same `T`, so the
+    /// value may be built wherever `T` is known, including the associated
+    /// const of a generic impl.
     ///
     /// # Safety
-    /// The caller must ensure that the provided RTTI actually matches the actor types.
+    /// `channel_rtti` and `error_rtti` must describe `T`'s channel and error
+    /// types.
     pub const unsafe fn new_named<T: ActorEndpoint + 'static>(
         name: &'static str,
         channel_rtti: ChannelRtti,
@@ -55,16 +60,11 @@ impl ActorRtti {
     pub const fn error(&self) -> SendSyncRtti {
         self.error_rtti
     }
-
-    /// Retrieve the identity of this RTTI.
-    pub fn identity(&self) -> usize {
-        core::ptr::from_ref(self).addr()
-    }
 }
 
 impl PartialEq for ActorRtti {
     fn eq(&self, other: &Self) -> bool {
-        self.identity() == other.identity()
+        self.type_id == other.type_id
     }
 }
 

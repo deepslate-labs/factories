@@ -159,7 +159,7 @@ pub fn dispatch_registry() -> &'static DispatchRegistry {
 /// The built form of the global handler registrations.
 #[derive(Debug)]
 pub struct DispatchRegistry {
-    /// Per-actor tables, sorted by actor RTTI identity.
+    /// Per-actor tables, sorted by actor type ID.
     actors: Box<[ActorDispatchTable]>,
 
     /// Number of collected registrations at build time, used to detect
@@ -177,8 +177,8 @@ impl DispatchRegistry {
         let frozen_count = regs.len();
 
         // Deterministic processing order independent of constructor run order.
-        regs.sort_by_key(|reg| (reg.actor.identity(), reg.message.identity()));
-        regs.dedup_by_key(|reg| (reg.actor.identity(), reg.message.identity()));
+        regs.sort_by_key(|reg| (reg.actor.type_id(), reg.message.identity()));
+        regs.dedup_by_key(|reg| (reg.actor.type_id(), reg.message.identity()));
 
         // Count the handling actors per message to classify unique vs. shared.
         let mut handler_count = BTreeMap::<usize, usize>::new();
@@ -199,7 +199,7 @@ impl DispatchRegistry {
         // Pass 1: messages handled by exactly one actor type get consecutive
         // IDs per actor, making their dispatch table a dense array.
         let mut pending = Vec::<PendingActor>::new();
-        for actor_regs in regs.chunk_by(|a, b| a.actor.identity() == b.actor.identity()) {
+        for actor_regs in regs.chunk_by(|a, b| a.actor == b.actor) {
             let mut actor = PendingActor {
                 actor: actor_regs[0].actor,
                 unique_base: next_id,
@@ -257,7 +257,7 @@ impl DispatchRegistry {
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
-        // `actors` inherits the by-identity sort of `regs`, which `table_for`
+        // `actors` inherits the by-type-ID sort of `regs`, which `table_for`
         // relies on for its binary search.
         Self {
             actors,
@@ -332,7 +332,7 @@ impl DispatchRegistry {
     /// Returns `None` if no handlers were registered for the actor.
     pub fn table_for(&self, actor: &ActorRtti) -> Option<&ActorDispatchTable> {
         self.actors
-            .binary_search_by_key(&actor.identity(), |table| table.actor.identity())
+            .binary_search_by_key(&actor.type_id(), |table| table.actor.type_id())
             .ok()
             .map(|idx| &self.actors[idx])
     }
