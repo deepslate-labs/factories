@@ -32,12 +32,17 @@ use crate::actor::supervision::WatchDeliveryPolicy;
 #[cfg(feature = "derive")]
 pub use factories_actor_macro::Actor;
 
-/// The heart of the actor system. Defines a struct as being an actor.
+/// The addressable half of an actor: how handles identify it and how a
+/// message is dispatched to it.
+///
+/// Handles, channels and the shared state depend only on this trait. A spawned
+/// actor additionally implements [`Actor`]. A type that is only ever reached
+/// through its channel, such as a stand-in for an actor in another process,
+/// implements this trait alone.
 ///
 /// # Safety
-/// An actor implementation must ensure that the associated RTTI
-/// const is of the actors self type.
-pub unsafe trait Actor: 'static {
+/// `RTTI` must be the RTTI declared for the implementing type.
+pub unsafe trait ActorEndpoint: 'static {
     const RTTI: &'static ActorRtti;
 
     type Channel: ActorChannel;
@@ -54,17 +59,32 @@ pub unsafe trait Actor: 'static {
     /// invoked.
     type RuntimeBinder: ActorRuntimeBinder;
 
-    /// The lock strategy used to gain access to the actor state.
-    type LockStrategy: LockStrategy<Self> + 'static;
-
-    /// The run loop that is used to drive this actor.
-    type RunLoop: ActorRunLoop<Self>;
-
     /// The typed handle returned when this actor is spawned.
     type TypedHandle: From<handle::TypedActorHandle<Self>>;
 
     /// User-defined data woven into the actor's shared state.
     type SharedData: Default + Send + Sync;
+
+    /// The context this actor's dispatchers are invoked with.
+    ///
+    /// `'static` keeps the dispatcher's function pointer signature late-bound
+    /// in the lifetime of the borrow it receives.
+    type DispatchContext: 'static;
+
+    /// The work this actor's dispatchers produce.
+    type Work: work::DispatchWork;
+}
+
+/// A spawned actor: an [`ActorEndpoint`] with state, a run loop and lifecycle
+/// hooks.
+pub trait Actor:
+    ActorEndpoint<DispatchContext: ActorRunLoopDispatchContext<Self>, Work: work::WorkConverter>
+{
+    /// The lock strategy used to gain access to the actor state.
+    type LockStrategy: LockStrategy<Self> + 'static;
+
+    /// The run loop that is used to drive this actor.
+    type RunLoop: ActorRunLoop<Self>;
 
     /// The event-source driver multiplexed onto this actor's run loop.
     type EventDriver: for<'a> From<&'a Self>;
@@ -87,7 +107,7 @@ pub unsafe trait Actor: 'static {
     fn on_start<'a>(
         &'a mut self,
         cx: ActorContext<'a, Self>,
-    ) -> impl IntoRunLoopWork<<Self::RunLoop as ActorRunLoop<Self>>::WorkConverter> + 'a {
+    ) -> impl IntoRunLoopWork<Self::Work> + 'a {
         let _ = cx;
         work::NoWork
     }
@@ -106,7 +126,7 @@ pub unsafe trait Actor: 'static {
         self,
         reason: lifecycle::StopReason<'a, Self>,
         cx: ActorContext<'a, Self>,
-    ) -> impl IntoRunLoopWork<<Self::RunLoop as ActorRunLoop<Self>>::WorkConverter> + 'a
+    ) -> impl IntoRunLoopWork<Self::Work> + 'a
     where
         Self: Sized,
     {
@@ -280,14 +300,23 @@ where
     note = "declare a `#[handler]` for `{M}` in the actor's `#[messages]` block, or implement \
             `MessageHandler<{M}>` by hand"
 )]
-pub trait MessageHandler<M: Message>: Actor {
+pub trait MessageHandler<M: Message>: Actor + MessageReceiver<M> {
     type AccessMode: AccessMode<Self> + 'static;
+}
 
+/// An [`ActorEndpoint`] that messages of type `M` can be sent to.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not receive `{M}` messages",
+    label = "no `MessageReceiver<{M}>` for this actor",
+    note = "declare a `#[handler]` for `{M}` in the actor's `#[messages]` block, or implement \
+            `MessageReceiver<{M}>` by hand"
+)]
+pub trait MessageReceiver<M: Message>: ActorEndpoint {
     /// The statically bound dispatcher for this actor/message pair.
     ///
     /// Usually written through
     /// [`implement_message_handler!`](crate::implement_message_handler) (which
-    /// emits this whole impl) or, at a lower level,
+    /// emits this impl and the [`MessageHandler`] one) or, at a lower level,
     /// [`declare_static_async_dispatcher!`](crate::declare_static_async_dispatcher);
     /// a custom implementation is also possible.
     const DISPATCHER: StaticDispatcher<Self, M>;
@@ -332,23 +361,19 @@ unsafe impl ActorRuntimeBinder for StaticOnlyBinder {
 }
 
 pub trait ActorRunLoop<A: Actor + ?Sized> {
-    /// The dispatch context type owned by the run loop.
+    /// The dispatch context this loop invokes dispatchers with.
     ///
-    /// `'static` is required so the dispatcher's fn-pointer signature can stay
-    /// late-bound in the call-site lifetime (HRTB-coercible). In practice the
-    /// run loop owns its dispatch context outright, so this is rarely a real
-    /// constraint.
+    /// An actor driven by this loop sets its
+    /// [`ActorEndpoint::DispatchContext`] to this type.
     type DispatchContext: ActorRunLoopDispatchContext<A> + 'static;
 
-    /// Selects how a handler's return becomes this loop's work, and what that
-    /// work *is* (its [`Erased`](crate::actor::work::WorkConverter::Erased)
-    /// representation).
+    /// The converter this loop drives work through.
     ///
-    /// `MessageHandler::handle` returns `impl IntoRunLoopWork<Self::WorkConverter>`;
-    /// the converter the loop ships decides what shapes it accepts (a `Send`
-    /// future for a work-stealing loop, a plain value for a single-thread loop,
-    /// ...), whether the resulting work is `Send`, and how it is driven. This is
-    /// where the loop owns its dispatch discipline.
+    /// An actor driven by this loop sets its [`ActorEndpoint::Work`] to this
+    /// type. Handlers and hooks return `impl IntoRunLoopWork` of it, so the
+    /// converter decides which shapes of work they may return (a `Send` future
+    /// for a work-stealing loop, a plain value for a single-thread loop),
+    /// whether the work is `Send`, and how it is driven.
     type WorkConverter: work::WorkConverter;
 }
 
@@ -446,7 +471,7 @@ impl<'a, A: Actor + ?Sized> ActorContext<'a, A> {
     /// returned handle is already aborted.
     pub fn defer<W>(&self, work: W) -> defer::DeferHandle
     where
-        W: work::IntoDeferredRunLoopWork<<A::RunLoop as ActorRunLoop<A>>::WorkConverter>,
+        W: work::IntoDeferredRunLoopWork<A::Work>,
     {
         self.push_deferred(work, |_| None)
     }
@@ -455,7 +480,7 @@ impl<'a, A: Actor + ?Sized> ActorContext<'a, A> {
     /// the actor as a message.
     ///
     /// Like [`defer`](Self::defer), except that the output is dispatched to this
-    /// actor's `MessageHandler<R>` once the work finishes. The
+    /// actor's `MessageReceiver<R>` once the work finishes. The
     /// continuation bypasses the mailbox: it is delivered even while the actor
     /// drains after [`stop`](Self::stop), and is preferred over mailbox messages
     /// (a soft preference - when a message arrives is not synchronized anyway).
@@ -464,12 +489,9 @@ impl<'a, A: Actor + ?Sized> ActorContext<'a, A> {
     /// handler must not assume the state it was deferred from.
     pub fn defer_continue<W, R>(&self, work: W) -> defer::DeferHandle
     where
-        W: work::IntoDeferredRunLoopWork<
-                <A::RunLoop as ActorRunLoop<A>>::WorkConverter,
-                Output = R,
-            >,
+        W: work::IntoDeferredRunLoopWork<A::Work, Output = R>,
         R: Message,
-        A: MessageHandler<R>,
+        A: MessageReceiver<R>,
     {
         self.push_deferred(work, defer::Continuation::of::<A, R>)
     }
@@ -480,7 +502,7 @@ impl<'a, A: Actor + ?Sized> ActorContext<'a, A> {
         finish: fn(W::Output) -> Option<defer::Continuation>,
     ) -> defer::DeferHandle
     where
-        W: work::IntoDeferredRunLoopWork<<A::RunLoop as ActorRunLoop<A>>::WorkConverter>,
+        W: work::IntoDeferredRunLoopWork<A::Work>,
     {
         match self.defer {
             // The origin is grabbed here, synchronously in the deferring handler:
@@ -517,10 +539,10 @@ impl<'a, A: Actor + ?Sized> ActorContext<'a, A> {
     /// The in-handler counterpart of
     /// [`TypedActorHandle::watch`](handle::TypedActorHandle::watch): it uses this
     /// actor's own weak self-reference, so no handle to self is needed. Requires
-    /// `Self: MessageHandler<Terminated>`.
+    /// `Self: MessageReceiver<Terminated>`.
     pub fn watch(&self, watched: &impl handle::ActorHandle, tag: u64)
     where
-        A: MessageHandler<supervision::Terminated> + 'static,
+        A: MessageReceiver<supervision::Terminated> + 'static,
         A::Channel: Send + Sync,
         A::Error: Send + Sync,
     {
@@ -534,14 +556,14 @@ impl<'a, A: Actor + ?Sized> ActorContext<'a, A> {
     /// The in-handler counterpart of
     /// [`TypedActorHandle::watch`](handle::TypedActorHandle::watch): it uses this
     /// actor's own weak self-reference, so no handle to self is needed. Requires
-    /// `Self: MessageHandler<Terminated>`.
+    /// `Self: MessageReceiver<Terminated>`.
     pub fn watch_with_policy(
         &self,
         watched: &impl handle::ActorHandle,
         tag: u64,
         delivery_policy: WatchDeliveryPolicy,
     ) where
-        A: MessageHandler<supervision::Terminated> + 'static,
+        A: MessageReceiver<supervision::Terminated> + 'static,
         A::Channel: Send + Sync,
         A::Error: Send + Sync,
     {

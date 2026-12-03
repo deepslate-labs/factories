@@ -2,7 +2,7 @@ use crate::actor::event::EventDriver;
 use crate::actor::extension::{Extension, ExtensionSet};
 use crate::actor::handle::{TypedActorHandle, WeakActorHandle};
 use crate::actor::state::{LifecycleState, SharedActorState};
-use crate::actor::{Actor, ActorInit};
+use crate::actor::{Actor, ActorEndpoint, ActorInit};
 use crate::spawn::{ActorTaskSpawner, CreatableChannel, IntoActorInit, SpawnableRunLoop};
 use typed_builder::TypedBuilder;
 
@@ -25,7 +25,7 @@ where
     A::Error: Send + Sync + 'static,
 {
     /// Options used to create the channel.
-    #[builder(default, default_where(<<A as Actor>::Channel as CreatableChannel>::CreationOptions: Default))]
+    #[builder(default, default_where(<<A as ActorEndpoint>::Channel as CreatableChannel>::CreationOptions: Default))]
     channel_options: <A::Channel as CreatableChannel>::CreationOptions,
 
     /// Configuration consumed by the run loop.
@@ -33,7 +33,7 @@ where
     loop_config: <A::RunLoop as SpawnableRunLoop<A>>::Config,
 
     /// The runtime binder placed on the actor identity.
-    #[builder(default, default_where(<A as Actor>::RuntimeBinder: Default))]
+    #[builder(default, default_where(<A as ActorEndpoint>::RuntimeBinder: Default))]
     binder: A::RuntimeBinder,
 
     /// Extensions injected onto the actor's shared state (see
@@ -117,7 +117,7 @@ where
     }
 
     /// The raw layer-0 assembly, yielding the bare [`TypedActorHandle`] before
-    /// the [`TypedHandle`](Actor::TypedHandle) conversion that `spawn` applies.
+    /// the [`TypedHandle`](ActorEndpoint::TypedHandle) conversion that `spawn` applies.
     fn assemble<I, M>(self, spawner: &impl ActorTaskSpawner, init: I) -> TypedActorHandle<A>
     where
         I: IntoActorInit<A, M>,

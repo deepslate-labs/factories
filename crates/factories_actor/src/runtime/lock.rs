@@ -251,7 +251,9 @@ mod tests {
     use crate::actor::handle::TypedActorHandle;
     use crate::actor::rtti::ActorRtti;
     use crate::actor::work::SendFutureConverter;
-    use crate::actor::{ActorRunLoop, ActorRunLoopDispatchContext, StaticOnlyBinder};
+    use crate::actor::{
+        ActorEndpoint, ActorRunLoop, ActorRunLoopDispatchContext, StaticOnlyBinder,
+    };
     use futures::FutureExt;
     // Minimal actor whose run loop (unsafely) claims serialized dispatch. It is
     // never spawned; the tests only exercise the strategy directly.
@@ -313,16 +315,21 @@ mod tests {
     crate::declare_actor_rtti!(LOCK_ACTOR_RTTI, LockActor);
 
     // SAFETY: The RTTI is declared for exactly this type.
-    unsafe impl Actor for LockActor {
+    unsafe impl ActorEndpoint for LockActor {
         const RTTI: &'static ActorRtti = LOCK_ACTOR_RTTI;
 
         type Channel = LockActorChannel;
         type Error = ();
         type RuntimeBinder = StaticOnlyBinder;
-        type LockStrategy = UnguardedLock<LockActor>;
-        type RunLoop = LockActorLoop;
         type TypedHandle = TypedActorHandle<Self>;
         type SharedData = ();
+        type DispatchContext = <LockActorLoop as ActorRunLoop<Self>>::DispatchContext;
+        type Work = <LockActorLoop as ActorRunLoop<Self>>::WorkConverter;
+    }
+
+    impl Actor for LockActor {
+        type LockStrategy = UnguardedLock<LockActor>;
+        type RunLoop = LockActorLoop;
         type EventDriver = DefaultMailboxDriver;
     }
 

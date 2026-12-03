@@ -1,4 +1,4 @@
-use crate::actor::Actor;
+use crate::actor::ActorEndpoint;
 use core::any::TypeId;
 use factories_rtti::SendSyncRtti;
 
@@ -19,7 +19,7 @@ impl ActorRtti {
     ///
     /// # Safety
     /// The caller must ensure that the provided RTTI actually matches the actor types.
-    pub const unsafe fn new_named<T: Actor + 'static>(
+    pub const unsafe fn new_named<T: ActorEndpoint + 'static>(
         name: &'static str,
         channel_rtti: ChannelRtti,
         error_rtti: SendSyncRtti,
@@ -105,11 +105,11 @@ macro_rules! declare_actor_rtti {
         pub const $name: &'static $crate::actor::rtti::ActorRtti = const {
             const CHANNEL_RTTI: $crate::actor::rtti::ChannelRtti =
                 $crate::actor::rtti::ChannelRtti::new($crate::factories_rtti::create_send_sync_rtti!(
-                    <$type as $crate::actor::Actor>::Channel
+                    <$type as $crate::actor::ActorEndpoint>::Channel
                 ));
 
             const ERROR_RTTI: $crate::factories_rtti::SendSyncRtti =
-                $crate::factories_rtti::create_send_sync_rtti!(<$type as $crate::actor::Actor>::Error);
+                $crate::factories_rtti::create_send_sync_rtti!(<$type as $crate::actor::ActorEndpoint>::Error);
 
             static VALUE: $crate::actor::rtti::ActorRtti = unsafe {
                 $crate::actor::rtti::ActorRtti::new_named::<$type>(

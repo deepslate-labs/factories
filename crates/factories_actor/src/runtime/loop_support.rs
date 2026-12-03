@@ -15,7 +15,8 @@ use crate::actor::state::SharedActorState;
 use crate::actor::supervision::ActorId;
 use crate::actor::work::{FutureWorkConverter, into_work};
 use crate::actor::{
-    Actor, ActorContext, ActorInit, ActorRunLoop, ActorRunLoopDispatchContext, LockStrategy,
+    Actor, ActorContext, ActorEndpoint, ActorInit, ActorRunLoop, ActorRunLoopDispatchContext,
+    LockStrategy,
 };
 use alloc::boxed::Box;
 use core::fmt::{Debug, Formatter};
@@ -69,15 +70,14 @@ type RunningDeferred =
 fn run_deferred<A>(entry: DeferredEntry<A>, actor_id: ActorId) -> RunningDeferred
 where
     A: Actor + ?Sized,
-    <A::RunLoop as ActorRunLoop<A>>::WorkConverter: FutureWorkConverter,
+    A::Work: FutureWorkConverter,
 {
     let DeferredEntry {
         work,
         registration,
         ticket,
     } = entry;
-    let work =
-        <<A::RunLoop as ActorRunLoop<A>>::WorkConverter as FutureWorkConverter>::deferred_into_future(work);
+    let work = <A::Work as FutureWorkConverter>::deferred_into_future(work);
     let work = ticket
         .origin()
         .instrument_deferred(A::RTTI.name(), actor_id, work);
@@ -152,8 +152,8 @@ impl<A: Actor + ?Sized> StandardDispatchContext<A> {
         deferred: &mut DeferredSet,
     ) -> Result<Option<StandardWork<'ctx>>, CapturedPanic>
     where
-        A::RunLoop: ActorRunLoop<A, DispatchContext = Self>,
-        <A::RunLoop as ActorRunLoop<A>>::WorkConverter: FutureWorkConverter,
+        A: ActorEndpoint<DispatchContext = Self>,
+        A::Work: FutureWorkConverter,
     {
         let outcome = poll_fn(|cx| {
             while let Poll::Ready(entry) = self.defer.poll_next(cx) {
@@ -193,8 +193,8 @@ impl<A: Actor + ?Sized> StandardDispatchContext<A> {
         // can hold the work in a set without pinning the driver.
         'ctx: 'turn,
         D: EventDriver<A, M> + Send,
-        A::RunLoop: ActorRunLoop<A, DispatchContext = Self>,
-        <A::RunLoop as ActorRunLoop<A>>::WorkConverter: FutureWorkConverter,
+        A: ActorEndpoint<DispatchContext = Self>,
+        A::Work: FutureWorkConverter,
     {
         capture_unwind(async move {
             let cx = EventContext::new(&self.lock_strategy, &self.shared);
@@ -209,11 +209,7 @@ impl<A: Actor + ?Sized> StandardDispatchContext<A> {
 
             // Unpacked to the converter's `Erased`; the standard loops drive it
             // as a `Send` future. The opaque cell is gone by here.
-            Some(
-                <<A::RunLoop as ActorRunLoop<A>>::WorkConverter as FutureWorkConverter>::into_future(
-                    erased,
-                ),
-            )
+            Some(<A::Work as FutureWorkConverter>::into_future(erased))
         })
         .await
     }
@@ -222,19 +218,15 @@ impl<A: Actor + ?Sized> StandardDispatchContext<A> {
     /// meanwhile.
     fn dispatch_continuation(&self, ready: ReadyContinuation) -> Option<StandardWork<'_>>
     where
-        A::RunLoop: ActorRunLoop<A, DispatchContext = Self>,
-        <A::RunLoop as ActorRunLoop<A>>::WorkConverter: FutureWorkConverter,
+        A: ActorEndpoint<DispatchContext = Self>,
+        A::Work: FutureWorkConverter,
     {
         let message = ready.into_dispatched::<A>()?;
         // SAFETY: `into_dispatched` checked the continuation was built for `A`,
         //         and it is dispatched from inside the loop, onto this - `A`'s -
         //         dispatch context.
         let erased = unsafe { message.dispatch_onto_loop::<A>(self) };
-        Some(
-            <<A::RunLoop as ActorRunLoop<A>>::WorkConverter as FutureWorkConverter>::into_future(
-                erased,
-            ),
-        )
+        Some(<A::Work as FutureWorkConverter>::into_future(erased))
     }
 
     /// The actor's shared state (lifecycle, failure).
@@ -250,7 +242,7 @@ impl<A: Actor + ?Sized> StandardDispatchContext<A> {
     pub async fn run_stop_hook(self)
     where
         A: Sized + Send,
-        <A::RunLoop as ActorRunLoop<A>>::WorkConverter: FutureWorkConverter,
+        A::Work: FutureWorkConverter,
     {
         // Work still queued here was never taken by the loop (a failure or
         // panic cut it short): it is dropped with the queue.
@@ -282,7 +274,7 @@ impl<A: Actor + ?Sized> StandardDispatchContext<A> {
 pub async fn run_stop_hook<A>(actor: A, shared: &SharedActorState<A>, self_ref: &WeakActorHandle<A>)
 where
     A: Actor + Send,
-    <A::RunLoop as ActorRunLoop<A>>::WorkConverter: FutureWorkConverter,
+    A::Work: FutureWorkConverter,
 {
     // Observable transition; a no-op if the actor never reached `Running`.
     shared.transition_stopping();
@@ -296,10 +288,8 @@ where
 
     // Erase the hook's work through the loop's converter, and drive it.
     let cx = ActorContext::new(shared, self_ref, None);
-    let stop =
-        into_work::<<A::RunLoop as ActorRunLoop<A>>::WorkConverter, _>(actor.on_stop(reason, cx));
-    let stop_fut =
-        <<A::RunLoop as ActorRunLoop<A>>::WorkConverter as FutureWorkConverter>::into_future(stop);
+    let stop = into_work::<A::Work, _>(actor.on_stop(reason, cx));
+    let stop_fut = <A::Work as FutureWorkConverter>::into_future(stop);
     if let Err(panic) = capture_unwind(crate::obs::run_on_stop(A::RTTI.name(), id, stop_fut)).await
     {
         crate::obs::stop_hook_panicked(A::RTTI.name(), id, &panic);
@@ -325,7 +315,7 @@ where
 /// a failure or panic already took the cell). Termination signals are pushed
 /// to watchers awaiting mailbox room, so none are dropped; the guard's
 /// non-awaiting fallback only covers aborts.
-pub async fn finish<A: Actor + ?Sized>(shared: &SharedActorState<A>) {
+pub async fn finish<A: ActorEndpoint + ?Sized>(shared: &SharedActorState<A>) {
     shared.mark_finished();
 
     let (outcome, failed) = match shared.termination_reason() {
@@ -406,7 +396,7 @@ pub trait StandardLoop<A: Actor + ?Sized>: ActorRunLoop<A> + Sized {
         A::LockStrategy: Send + Sync,
         A::Error: Send + Sync,
         WeakActorHandle<A>: Send + Sync,
-        <A::RunLoop as ActorRunLoop<A>>::WorkConverter: FutureWorkConverter;
+        A::Work: FutureWorkConverter;
 }
 
 /// The standard spawn scaffolding: drop-guard, init, driver selection, then hand
@@ -419,7 +409,9 @@ pub async fn standard_run_with<A, L, I, M>(
     mailbox: M,
     self_ref: WeakActorHandle<A>,
 ) where
-    A: Actor<RunLoop = L> + Into<A::LockStrategy> + Send,
+    A: Actor<RunLoop = L, DispatchContext = StandardDispatchContext<A>>
+        + Into<A::LockStrategy>
+        + Send,
     L: StandardLoop<A>,
     I: ActorInit<A> + Send + 'static,
     I::Fut: Send,
@@ -428,7 +420,7 @@ pub async fn standard_run_with<A, L, I, M>(
     A::Error: Send + Sync + 'static,
     WeakActorHandle<A>: Send + Sync,
     M: Send + 'static,
-    <A::RunLoop as ActorRunLoop<A>>::WorkConverter: FutureWorkConverter,
+    A::Work: FutureWorkConverter,
 {
     // Loop exit, handler panic and task abort all transition to `Dead`.
     let _guard = shared.dead_on_drop();
@@ -453,12 +445,8 @@ pub async fn standard_run_with<A, L, I, M>(
         // only observes `Running` once startup has completed.
         {
             let cx = ActorContext::new(&shared, &self_ref, Some(&defer));
-            let start =
-                into_work::<<A::RunLoop as ActorRunLoop<A>>::WorkConverter, _>(actor.on_start(cx));
-            let start_fut =
-                <<A::RunLoop as ActorRunLoop<A>>::WorkConverter as FutureWorkConverter>::into_future(
-                    start,
-                );
+            let start = into_work::<A::Work, _>(actor.on_start(cx));
+            let start_fut = <A::Work as FutureWorkConverter>::into_future(start);
             if let Some(panic) = drive_capturing_panics(crate::obs::run_on_start(
                 A::RTTI.name(),
                 shared.id(),

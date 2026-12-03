@@ -424,8 +424,7 @@ fn expand_lifecycle_hook(
     let context = quote!(#krate::actor::ActorContext);
     let result = quote!(#krate::runtime::result::ResultLike);
     let converter = quote!(
-        <<Self as #krate::actor::Actor>::RunLoop
-            as #krate::actor::ActorRunLoop<Self>>::WorkConverter
+        <Self as #krate::actor::ActorEndpoint>::Work
     );
 
     // The call into the renamed inherent method, forwarding the hook's params.

@@ -3,11 +3,11 @@
 //! A run loop drives *work*, not necessarily futures. A handler returns whatever
 //! its loop's [`WorkConverter`](crate::actor::ActorRunLoop::WorkConverter)
 //! accepts; [`IntoRunLoopWork`] turns that into the converter's own
-//! [`Erased`](WorkConverter::Erased) representation. A future is just *one* thing
+//! [`Erased`](DispatchWork::Erased) representation. A future is just *one* thing
 //! a converter accepts.
 //!
 //! The dispatcher fn-pointer is uniform across every actor/message pair, so it
-//! cannot name the converter's [`Erased`](WorkConverter::Erased) in its return
+//! cannot name the converter's [`Erased`](DispatchWork::Erased) in its return
 //! type. Rather than heap-erase the value to launder it across that boundary, the
 //! dispatch site
 //! ([`dispatch_onto_loop`](crate::actor::dispatch::DispatchedActorMessage::dispatch_onto_loop))
@@ -23,17 +23,25 @@ use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::Pin;
 
+/// The work an actor's dispatchers produce.
+///
+/// An [`ActorEndpoint`](crate::actor::ActorEndpoint) names one of these as its
+/// [`Work`](crate::actor::ActorEndpoint::Work). For a spawned actor it is the
+/// run loop's [`WorkConverter`]. An endpoint that is never spawned can use any
+/// type, such as an encoded frame.
+pub trait DispatchWork {
+    /// The unit of work a dispatcher writes for one message, valid for `'a`.
+    type Erased<'a>;
+}
+
 /// Selects how a handler's return becomes a run loop's work, and what that work
 /// *is*. A run loop names one of these via
 /// [`WorkConverter`](crate::actor::ActorRunLoop::WorkConverter).
 ///
 /// This trait mandates nothing about how work is driven - that is the loop's
-/// business once it has [`Erased`](Self::Erased) back. A loop that drives by
+/// business once it has [`Erased`](DispatchWork::Erased) back. A loop that drives by
 /// polling additionally implements [`FutureWorkConverter`].
-pub trait WorkConverter {
-    /// This loop's unit of work, valid for `'a`.
-    type Erased<'a>;
-
+pub trait WorkConverter: DispatchWork {
     /// This loop's unit of *deferred* work: owned (it borrows neither the actor
     /// nor the loop), run alongside the loop's dispatches without holding the
     /// actor's lock, and resolving to an optional [`Continuation`] the loop
@@ -53,7 +61,10 @@ pub trait WorkConverter {
 /// Kept separate from [`WorkConverter`] so the base trait stays protocol-free: a
 /// loop with a non-poll protocol implements only `WorkConverter` and supplies its
 /// own dispatch path.
-pub trait FutureWorkConverter: WorkConverter {
+///
+/// Deferred work must be `Send`, because the standard loops keep it queued on
+/// a task that may migrate between threads.
+pub trait FutureWorkConverter: WorkConverter<Deferred: Send> {
     /// View this converter's work as the `Send` future the standard loops drive.
     fn into_future<'a>(work: Self::Erased<'a>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
@@ -65,7 +76,7 @@ pub trait FutureWorkConverter: WorkConverter {
 }
 
 /// Turn a handler's return value into a run loop's
-/// [`Erased`](WorkConverter::Erased) work.
+/// [`Erased`](DispatchWork::Erased) work.
 ///
 /// `C` is the loop's converter; impls keyed on different converters never
 /// overlap (the trait solver sees distinct trait references), so a loop can
@@ -116,8 +127,11 @@ where
 #[derive(Debug, Default, Copy, Clone)]
 pub struct SendFutureConverter;
 
-impl WorkConverter for SendFutureConverter {
+impl DispatchWork for SendFutureConverter {
     type Erased<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
+impl WorkConverter for SendFutureConverter {
     type Deferred = Pin<Box<dyn Future<Output = Option<Continuation>> + Send>>;
 
     fn empty<'a>() -> Self::Erased<'a> {

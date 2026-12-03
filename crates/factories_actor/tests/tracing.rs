@@ -21,7 +21,10 @@ use factories_actor::actor::lifecycle::StopReason;
 use factories_actor::actor::rtti::ActorRtti;
 use factories_actor::actor::supervision::Terminated;
 use factories_actor::actor::work::IntoRunLoopWork;
-use factories_actor::actor::{Actor, ActorContext, ActorRunLoop, MessageHandler, StaticOnlyBinder};
+use factories_actor::actor::{
+    Actor, ActorContext, ActorEndpoint, ActorRunLoop, MessageHandler, MessageReceiver,
+    StaticOnlyBinder,
+};
 use factories_actor::runtime::lock::{self, UnguardedLock};
 use factories_actor::runtime::sequential_loop::SequentialRunLoop;
 use factories_actor::runtime::tokio::{TokioMpscActorChannel, TokioTaskSpawner};
@@ -170,16 +173,21 @@ struct Pinged;
 declare_actor_rtti!(PINGED_RTTI, Pinged);
 
 // SAFETY: The RTTI is declared for exactly this type.
-unsafe impl Actor for Pinged {
+unsafe impl ActorEndpoint for Pinged {
     const RTTI: &'static ActorRtti = PINGED_RTTI;
 
     type Channel = TokioMpscActorChannel;
     type Error = core::convert::Infallible;
     type RuntimeBinder = StaticOnlyBinder;
-    type LockStrategy = UnguardedLock<Pinged>;
-    type RunLoop = SequentialRunLoop<Pinged>;
     type TypedHandle = TypedActorHandle<Self>;
     type SharedData = ();
+    type DispatchContext = <SequentialRunLoop<Pinged> as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <SequentialRunLoop<Pinged> as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for Pinged {
+    type LockStrategy = UnguardedLock<Pinged>;
+    type RunLoop = SequentialRunLoop<Pinged>;
     type EventDriver = DefaultMailboxDriver;
 
     fn on_start<'a>(
@@ -204,7 +212,9 @@ declare_message!(Ping, ());
 
 impl MessageHandler<Ping> for Pinged {
     type AccessMode = lock::Exclusive;
+}
 
+impl MessageReceiver<Ping> for Pinged {
     const DISPATCHER: StaticDispatcher<Pinged, Ping> =
         declare_static_async_dispatcher!(Pinged, Ping, |ctx| async move {
             let (_guard, _message, answer) = ctx.into_parts();
@@ -225,16 +235,21 @@ struct Cycle;
 declare_actor_rtti!(CYCLE_RTTI, Cycle);
 
 // SAFETY: The RTTI is declared for exactly this type.
-unsafe impl Actor for Cycle {
+unsafe impl ActorEndpoint for Cycle {
     const RTTI: &'static ActorRtti = CYCLE_RTTI;
 
     type Channel = TokioMpscActorChannel;
     type Error = core::convert::Infallible;
     type RuntimeBinder = StaticOnlyBinder;
-    type LockStrategy = UnguardedLock<Cycle>;
-    type RunLoop = SequentialRunLoop<Cycle>;
     type TypedHandle = TypedActorHandle<Self>;
     type SharedData = ();
+    type DispatchContext = <SequentialRunLoop<Cycle> as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <SequentialRunLoop<Cycle> as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for Cycle {
+    type LockStrategy = UnguardedLock<Cycle>;
+    type RunLoop = SequentialRunLoop<Cycle>;
     type EventDriver = DefaultMailboxDriver;
 }
 
@@ -291,22 +306,29 @@ struct Watcher;
 declare_actor_rtti!(WATCHER_RTTI, Watcher);
 
 // SAFETY: The RTTI is declared for exactly this type.
-unsafe impl Actor for Watcher {
+unsafe impl ActorEndpoint for Watcher {
     const RTTI: &'static ActorRtti = WATCHER_RTTI;
 
     type Channel = TokioMpscActorChannel;
     type Error = core::convert::Infallible;
     type RuntimeBinder = StaticOnlyBinder;
-    type LockStrategy = UnguardedLock<Watcher>;
-    type RunLoop = SequentialRunLoop<Watcher>;
     type TypedHandle = TypedActorHandle<Self>;
     type SharedData = ();
+    type DispatchContext = <SequentialRunLoop<Watcher> as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <SequentialRunLoop<Watcher> as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for Watcher {
+    type LockStrategy = UnguardedLock<Watcher>;
+    type RunLoop = SequentialRunLoop<Watcher>;
     type EventDriver = DefaultMailboxDriver;
 }
 
 impl MessageHandler<Terminated> for Watcher {
     type AccessMode = lock::Exclusive;
+}
 
+impl MessageReceiver<Terminated> for Watcher {
     const DISPATCHER: StaticDispatcher<Watcher, Terminated> =
         declare_static_async_dispatcher!(Watcher, Terminated, |ctx| async move {
             drop(ctx);
@@ -350,16 +372,21 @@ struct Fragile;
 declare_actor_rtti!(FRAGILE_RTTI, Fragile);
 
 // SAFETY: The RTTI is declared for exactly this type.
-unsafe impl Actor for Fragile {
+unsafe impl ActorEndpoint for Fragile {
     const RTTI: &'static ActorRtti = FRAGILE_RTTI;
 
     type Channel = TokioMpscActorChannel;
     type Error = Kaboom;
     type RuntimeBinder = StaticOnlyBinder;
-    type LockStrategy = UnguardedLock<Fragile>;
-    type RunLoop = SequentialRunLoop<Fragile>;
     type TypedHandle = TypedActorHandle<Self>;
     type SharedData = ();
+    type DispatchContext = <SequentialRunLoop<Fragile> as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <SequentialRunLoop<Fragile> as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for Fragile {
+    type LockStrategy = UnguardedLock<Fragile>;
+    type RunLoop = SequentialRunLoop<Fragile>;
     type EventDriver = DefaultMailboxDriver;
 }
 
@@ -369,7 +396,9 @@ declare_message!(Detonate, ());
 
 impl MessageHandler<Detonate> for Fragile {
     type AccessMode = lock::Exclusive;
+}
 
+impl MessageReceiver<Detonate> for Fragile {
     const DISPATCHER: StaticDispatcher<Fragile, Detonate> =
         declare_static_async_dispatcher!(Fragile, Detonate, |ctx| async move {
             let actor_cx = ctx.actor_context();
@@ -453,16 +482,21 @@ struct Doomed;
 declare_actor_rtti!(DOOMED_RTTI, Doomed);
 
 // SAFETY: The RTTI is declared for exactly this type.
-unsafe impl Actor for Doomed {
+unsafe impl ActorEndpoint for Doomed {
     const RTTI: &'static ActorRtti = DOOMED_RTTI;
 
     type Channel = TokioMpscActorChannel;
     type Error = core::convert::Infallible;
     type RuntimeBinder = StaticOnlyBinder;
-    type LockStrategy = UnguardedLock<Doomed>;
-    type RunLoop = SequentialRunLoop<Doomed>;
     type TypedHandle = TypedActorHandle<Self>;
     type SharedData = ();
+    type DispatchContext = <SequentialRunLoop<Doomed> as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <SequentialRunLoop<Doomed> as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for Doomed {
+    type LockStrategy = UnguardedLock<Doomed>;
+    type RunLoop = SequentialRunLoop<Doomed>;
     type EventDriver = DefaultMailboxDriver;
 }
 
@@ -472,7 +506,9 @@ declare_message!(Boom, ());
 
 impl MessageHandler<Boom> for Doomed {
     type AccessMode = lock::Exclusive;
+}
 
+impl MessageReceiver<Boom> for Doomed {
     const DISPATCHER: StaticDispatcher<Doomed, Boom> =
         declare_static_async_dispatcher!(Doomed, Boom, |_ctx| async move {
             panic!("boom");
@@ -510,16 +546,21 @@ struct StopBombed;
 declare_actor_rtti!(STOP_BOMBED_RTTI, StopBombed);
 
 // SAFETY: The RTTI is declared for exactly this type.
-unsafe impl Actor for StopBombed {
+unsafe impl ActorEndpoint for StopBombed {
     const RTTI: &'static ActorRtti = STOP_BOMBED_RTTI;
 
     type Channel = TokioMpscActorChannel;
     type Error = core::convert::Infallible;
     type RuntimeBinder = StaticOnlyBinder;
-    type LockStrategy = UnguardedLock<StopBombed>;
-    type RunLoop = SequentialRunLoop<StopBombed>;
     type TypedHandle = TypedActorHandle<Self>;
     type SharedData = ();
+    type DispatchContext = <SequentialRunLoop<StopBombed> as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <SequentialRunLoop<StopBombed> as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for StopBombed {
+    type LockStrategy = UnguardedLock<StopBombed>;
+    type RunLoop = SequentialRunLoop<StopBombed>;
     type EventDriver = DefaultMailboxDriver;
 
     fn on_stop<'a>(
@@ -655,16 +696,21 @@ struct Deferring;
 declare_actor_rtti!(DEFERRING_RTTI, Deferring);
 
 // SAFETY: The RTTI is declared for exactly this type.
-unsafe impl Actor for Deferring {
+unsafe impl ActorEndpoint for Deferring {
     const RTTI: &'static ActorRtti = DEFERRING_RTTI;
 
     type Channel = TokioMpscActorChannel;
     type Error = core::convert::Infallible;
     type RuntimeBinder = StaticOnlyBinder;
-    type LockStrategy = UnguardedLock<Deferring>;
-    type RunLoop = SequentialRunLoop<Deferring>;
     type TypedHandle = TypedActorHandle<Self>;
     type SharedData = ();
+    type DispatchContext = <SequentialRunLoop<Deferring> as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <SequentialRunLoop<Deferring> as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for Deferring {
+    type LockStrategy = UnguardedLock<Deferring>;
+    type RunLoop = SequentialRunLoop<Deferring>;
     type EventDriver = DefaultMailboxDriver;
 
     fn on_start<'a>(

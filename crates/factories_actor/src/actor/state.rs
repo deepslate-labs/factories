@@ -1,4 +1,4 @@
-use crate::actor::Actor;
+use crate::actor::ActorEndpoint;
 use crate::actor::extension::ExtensionSet;
 use crate::actor::lifecycle::{CapturedPanic, TerminationKind, TerminationReason};
 use crate::actor::supervision::{ActorId, Subscription};
@@ -229,7 +229,7 @@ impl LifecycleCell {
     }
 }
 
-struct InnerSharedActorState<A: Actor + ?Sized> {
+struct InnerSharedActorState<A: ActorEndpoint + ?Sized> {
     id: ActorId,
     reason: OnceCell<TerminationReason<A>>,
     lifecycle: LifecycleCell,
@@ -261,7 +261,7 @@ struct InnerSharedActorState<A: Actor + ?Sized> {
     capture_birth: OnceCell<Option<crate::capture::CaptureFrame>>,
 }
 
-impl<A: Actor + ?Sized> InnerSharedActorState<A> {
+impl<A: ActorEndpoint + ?Sized> InnerSharedActorState<A> {
     fn new(extensions: ExtensionSet) -> Self {
         Self {
             id: ActorId::new(),
@@ -279,7 +279,7 @@ impl<A: Actor + ?Sized> InnerSharedActorState<A> {
     }
 }
 
-impl<A: Actor + ?Sized> Debug for InnerSharedActorState<A>
+impl<A: ActorEndpoint + ?Sized> Debug for InnerSharedActorState<A>
 where
     A::Error: Debug,
     A::SharedData: Debug,
@@ -296,11 +296,11 @@ where
 }
 
 /// State shared between the identity and run loop.
-pub struct SharedActorState<A: Actor + ?Sized> {
+pub struct SharedActorState<A: ActorEndpoint + ?Sized> {
     inner: Arc<InnerSharedActorState<A>>,
 }
 
-impl<A: Actor + ?Sized> SharedActorState<A> {
+impl<A: ActorEndpoint + ?Sized> SharedActorState<A> {
     /// Create the shared state, seeding it with the extensions injected at spawn
     /// (empty for an actor with none). The set is frozen here for the actor's life.
     pub fn new(extensions: ExtensionSet) -> Self {
@@ -440,7 +440,7 @@ impl<A: Actor + ?Sized> SharedActorState<A> {
     }
 
     /// The actor's user-defined shared data
-    /// ([`Actor::SharedData`]).
+    /// ([`ActorEndpoint::SharedData`]).
     pub fn shared_data(&self) -> &A::SharedData {
         &self.inner.shared_data
     }
@@ -543,7 +543,7 @@ impl<A: Actor + ?Sized> SharedActorState<A> {
     }
 }
 
-impl<A: Actor + ?Sized> Clone for SharedActorState<A> {
+impl<A: ActorEndpoint + ?Sized> Clone for SharedActorState<A> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -551,7 +551,7 @@ impl<A: Actor + ?Sized> Clone for SharedActorState<A> {
     }
 }
 
-impl<A: Actor + ?Sized> Debug for SharedActorState<A>
+impl<A: ActorEndpoint + ?Sized> Debug for SharedActorState<A>
 where
     Arc<InnerSharedActorState<A>>: Debug,
 {
@@ -569,11 +569,11 @@ where
 /// still await the actor's death. It neither keeps the actor alive nor drives
 /// its lifecycle - that stays with whoever owns the [`SharedActorState`] (the
 /// assembler and the run loop).
-pub struct ActorStatus<A: Actor + ?Sized> {
+pub struct ActorStatus<A: ActorEndpoint + ?Sized> {
     shared: SharedActorState<A>,
 }
 
-impl<A: Actor + ?Sized> ActorStatus<A> {
+impl<A: ActorEndpoint + ?Sized> ActorStatus<A> {
     pub(crate) const fn new(shared: SharedActorState<A>) -> Self {
         Self { shared }
     }
@@ -622,7 +622,7 @@ impl<A: Actor + ?Sized> ActorStatus<A> {
         self.shared.wait_for_terminal()
     }
 
-    /// The actor's user-defined shared data ([`Actor::SharedData`]).
+    /// The actor's user-defined shared data ([`ActorEndpoint::SharedData`]).
     pub fn shared_data(&self) -> &A::SharedData {
         self.shared.shared_data()
     }
@@ -633,7 +633,7 @@ impl<A: Actor + ?Sized> ActorStatus<A> {
     }
 }
 
-impl<A: Actor + ?Sized> Clone for ActorStatus<A> {
+impl<A: ActorEndpoint + ?Sized> Clone for ActorStatus<A> {
     fn clone(&self) -> Self {
         Self {
             shared: self.shared.clone(),
@@ -641,7 +641,7 @@ impl<A: Actor + ?Sized> Clone for ActorStatus<A> {
     }
 }
 
-impl<A: Actor + ?Sized> Debug for ActorStatus<A>
+impl<A: ActorEndpoint + ?Sized> Debug for ActorStatus<A>
 where
     SharedActorState<A>: Debug,
 {
@@ -653,11 +653,11 @@ where
 }
 
 /// Guard that transitions an actor's lifecycle to `Dead` when dropped.
-pub struct DeadOnDropGuard<A: Actor + ?Sized> {
+pub struct DeadOnDropGuard<A: ActorEndpoint + ?Sized> {
     state: SharedActorState<A>,
 }
 
-impl<A: Actor + ?Sized> Drop for DeadOnDropGuard<A> {
+impl<A: ActorEndpoint + ?Sized> Drop for DeadOnDropGuard<A> {
     fn drop(&mut self) {
         // Record the fallback outcome before the terminal transition, so
         // observers of `Dead` always see *some* reason. A clean drain, a
@@ -687,7 +687,7 @@ impl<A: Actor + ?Sized> Drop for DeadOnDropGuard<A> {
     }
 }
 
-impl<A: Actor + ?Sized> Debug for DeadOnDropGuard<A> {
+impl<A: ActorEndpoint + ?Sized> Debug for DeadOnDropGuard<A> {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DeadOnDropGuard").finish()
     }

@@ -30,7 +30,7 @@ use crate::actor::dispatch::{
 };
 use crate::actor::rtti::ActorRtti;
 use crate::actor::work::WorkConverter;
-use crate::actor::{Actor, ActorRunLoop, MessageHandler};
+use crate::actor::{Actor, ActorEndpoint, MessageReceiver};
 use crate::message::Message;
 use crate::message::envelope::MessageEnvelope;
 use alloc::collections::VecDeque;
@@ -41,8 +41,7 @@ use futures::future::{AbortHandle, AbortRegistration};
 use futures::task::AtomicWaker;
 
 /// The deferred work type of `A`'s run loop.
-pub type DeferredWork<A> =
-    <<<A as Actor>::RunLoop as ActorRunLoop<A>>::WorkConverter as WorkConverter>::Deferred;
+pub type DeferredWork<A> = <<A as ActorEndpoint>::Work as WorkConverter>::Deferred;
 
 /// The message a finished piece of deferred work sends back to its actor.
 ///
@@ -59,7 +58,7 @@ impl Continuation {
     /// Pair `message` with `A`'s dispatcher for it.
     pub(crate) fn of<A, M>(message: M) -> Option<Self>
     where
-        A: MessageHandler<M> + ?Sized,
+        A: MessageReceiver<M> + ?Sized,
         M: Message,
     {
         Some(Self {

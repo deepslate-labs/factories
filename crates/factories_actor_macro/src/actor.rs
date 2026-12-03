@@ -194,9 +194,9 @@ pub fn derive_actor(input: DeriveInput) -> TokenStream {
             /// [`TypedActorHandle::erase_type`](::factories::actor::handle::TypedActorHandle::erase_type)).
             pub fn erase_type(self) -> #krate::actor::handle::AnyActorHandle
             where
-                <#ident as #krate::actor::Actor>::Channel:
+                <#ident as #krate::actor::ActorEndpoint>::Channel:
                     ::core::marker::Send + ::core::marker::Sync,
-                <#ident as #krate::actor::Actor>::Error:
+                <#ident as #krate::actor::ActorEndpoint>::Error:
                     ::core::marker::Send + ::core::marker::Sync,
             {
                 self.0.erase_type()
@@ -216,17 +216,23 @@ pub fn derive_actor(input: DeriveInput) -> TokenStream {
 
             #event_loop_items
 
-            unsafe impl #krate::actor::Actor for #ident {
+            unsafe impl #krate::actor::ActorEndpoint for #ident {
                 const RTTI: &'static #krate::actor::rtti::ActorRtti =
                     __DERIVED_ACTOR_RTTI;
 
                 type Channel = #channel;
                 type Error = #error;
                 type RuntimeBinder = #binder;
-                type LockStrategy = #lock;
-                type RunLoop = #run_loop;
                 type TypedHandle = #handle_ident;
                 type SharedData = #shared;
+                type DispatchContext =
+                    <#run_loop as #krate::actor::ActorRunLoop<Self>>::DispatchContext;
+                type Work = <#run_loop as #krate::actor::ActorRunLoop<Self>>::WorkConverter;
+            }
+
+            impl #krate::actor::Actor for #ident {
+                type LockStrategy = #lock;
+                type RunLoop = #run_loop;
                 type EventDriver = #event_driver;
 
                 #lifecycle_hooks
@@ -246,12 +252,11 @@ pub fn derive_actor(input: DeriveInput) -> TokenStream {
 /// impl the fallback arm yields no work, exactly like the default.
 fn generated_lifecycle_hooks(ident: &Ident, krate: &TokenStream) -> TokenStream {
     let actor = quote!(#krate::actor::Actor);
-    let run_loop = quote!(#krate::actor::ActorRunLoop);
     let lifecycle = quote!(#krate::actor::lifecycle);
     let work = quote!(#krate::actor::work);
     let context = quote!(#krate::actor::ActorContext);
     let specialize = quote!(#krate::factories_rtti::_imp::match_specialize);
-    let converter = quote!(<<Self as #actor>::RunLoop as #run_loop<Self>>::WorkConverter);
+    let converter = quote!(<Self as #krate::actor::ActorEndpoint>::Work);
     let into_work_ty = quote!(impl #work::IntoRunLoopWork<#converter>);
     let empty = quote!(<#converter as #work::WorkConverter>::empty());
 

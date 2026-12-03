@@ -9,7 +9,7 @@ use factories_actor::actor::dispatch::StaticDispatcher;
 use factories_actor::actor::event::DefaultMailboxDriver;
 use factories_actor::actor::handle::{ActorHandle, TypedActorHandle};
 use factories_actor::actor::rtti::ActorRtti;
-use factories_actor::actor::{Actor, MessageHandler};
+use factories_actor::actor::{Actor, ActorEndpoint, ActorRunLoop, MessageHandler, MessageReceiver};
 use factories_actor::message::Message;
 use factories_actor::message::channel::answer_channel;
 use factories_actor::message::envelope::MessageEnvelope;
@@ -33,16 +33,21 @@ struct Calc {
 declare_actor_rtti!(CALC_RTTI, Calc);
 
 // SAFETY: The RTTI is declared for exactly this type.
-unsafe impl Actor for Calc {
+unsafe impl ActorEndpoint for Calc {
     const RTTI: &'static ActorRtti = CALC_RTTI;
 
     type Channel = TokioMpscActorChannel;
     type Error = core::convert::Infallible;
     type RuntimeBinder = RegistryBinder<Calc>;
-    type LockStrategy = TokioMutexLock<Calc>;
-    type RunLoop = ConcurrentRunLoop<Calc>;
     type TypedHandle = TypedActorHandle<Self>;
     type SharedData = ();
+    type DispatchContext = <ConcurrentRunLoop<Calc> as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <ConcurrentRunLoop<Calc> as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for Calc {
+    type LockStrategy = TokioMutexLock<Calc>;
+    type RunLoop = ConcurrentRunLoop<Calc>;
     type EventDriver = DefaultMailboxDriver;
 }
 
@@ -56,16 +61,21 @@ struct Mirror;
 declare_actor_rtti!(MIRROR_RTTI, Mirror);
 
 // SAFETY: The RTTI is declared for exactly this type.
-unsafe impl Actor for Mirror {
+unsafe impl ActorEndpoint for Mirror {
     const RTTI: &'static ActorRtti = MIRROR_RTTI;
 
     type Channel = TokioMpscActorChannel;
     type Error = core::convert::Infallible;
     type RuntimeBinder = RegistryBinder<Mirror>;
-    type LockStrategy = TokioRwLock<Mirror>;
-    type RunLoop = ConcurrentRunLoop<Mirror>;
     type TypedHandle = TypedActorHandle<Self>;
     type SharedData = ();
+    type DispatchContext = <ConcurrentRunLoop<Mirror> as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <ConcurrentRunLoop<Mirror> as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for Mirror {
+    type LockStrategy = TokioRwLock<Mirror>;
+    type RunLoop = ConcurrentRunLoop<Mirror>;
     type EventDriver = DefaultMailboxDriver;
 }
 
@@ -77,7 +87,9 @@ declare_message!(AddValue, ());
 
 impl MessageHandler<AddValue> for Calc {
     type AccessMode = Exclusive;
+}
 
+impl MessageReceiver<AddValue> for Calc {
     const DISPATCHER: StaticDispatcher<Calc, AddValue> =
         declare_static_async_dispatcher!(Calc, AddValue, |ctx| async move {
             let (mut guard, message, _) = ctx.into_parts();
@@ -95,7 +107,9 @@ declare_message!(GetValue, u32);
 
 impl MessageHandler<GetValue> for Calc {
     type AccessMode = Exclusive;
+}
 
+impl MessageReceiver<GetValue> for Calc {
     const DISPATCHER: StaticDispatcher<Calc, GetValue> =
         declare_static_async_dispatcher!(Calc, GetValue, |ctx| async move {
             let (guard, _, answer) = ctx.into_parts();
@@ -114,7 +128,9 @@ declare_message!(Describe, String);
 
 impl MessageHandler<Describe> for Calc {
     type AccessMode = Exclusive;
+}
 
+impl MessageReceiver<Describe> for Calc {
     const DISPATCHER: StaticDispatcher<Calc, Describe> =
         declare_static_async_dispatcher!(Calc, Describe, |ctx| async move {
             let (guard, _, answer) = ctx.into_parts();
@@ -128,7 +144,9 @@ register_dynamic_handler!(Calc, Describe);
 
 impl MessageHandler<Describe> for Mirror {
     type AccessMode = Shared;
+}
 
+impl MessageReceiver<Describe> for Mirror {
     const DISPATCHER: StaticDispatcher<Mirror, Describe> =
         declare_static_async_dispatcher!(Mirror, Describe, |ctx| async move {
             let (_, _, answer) = ctx.into_parts();
@@ -147,7 +165,9 @@ declare_message!(Unregistered, ());
 
 impl MessageHandler<Unregistered> for Calc {
     type AccessMode = Exclusive;
+}
 
+impl MessageReceiver<Unregistered> for Calc {
     const DISPATCHER: StaticDispatcher<Calc, Unregistered> =
         declare_static_async_dispatcher!(Calc, Unregistered, |ctx| async move {
             drop(ctx);

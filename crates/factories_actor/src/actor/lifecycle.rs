@@ -11,8 +11,8 @@
 //! `Send`-ness exactly as it does message-handler work; the default is a no-op
 //! ([`NoWork`](crate::actor::work::NoWork)).
 
-use crate::actor::work::WorkConverter;
-use crate::actor::{Actor, ActorContext, ActorRunLoop};
+use crate::actor::work::DispatchWork;
+use crate::actor::{Actor, ActorContext, ActorEndpoint};
 use alloc::boxed::Box;
 use alloc::string::String;
 use core::any::Any;
@@ -88,7 +88,7 @@ impl Debug for CapturedPanic {
 
 /// Why an actor's run loop is stopping, handed to
 /// [`on_stop`](crate::actor::Actor::on_stop).
-pub enum StopReason<'a, A: Actor + ?Sized> {
+pub enum StopReason<'a, A: ActorEndpoint + ?Sized> {
     /// The event source signalled completion - the mailbox closed because the
     /// last handle dropped or the actor [asked to stop](crate::actor::ActorContext::stop)
     /// - and the loop drained without failing.
@@ -108,7 +108,7 @@ pub enum StopReason<'a, A: Actor + ?Sized> {
 
 /// The recorded outcome of an actor, observable through
 /// [`SharedActorState::termination_reason`](crate::actor::state::SharedActorState::termination_reason).
-pub enum TerminationReason<A: Actor + ?Sized> {
+pub enum TerminationReason<A: ActorEndpoint + ?Sized> {
     /// The run loop drained and exited cleanly: the last handle dropped, or the
     /// actor [asked to stop](crate::actor::ActorContext::stop).
     Finished,
@@ -132,7 +132,7 @@ pub enum TerminationReason<A: Actor + ?Sized> {
     Aborted,
 }
 
-impl<A: Actor + ?Sized> TerminationReason<A> {
+impl<A: ActorEndpoint + ?Sized> TerminationReason<A> {
     /// The error-free discriminant of this reason.
     ///
     /// This is what watchers observe: a heterogeneous supervisor cannot name a
@@ -148,7 +148,7 @@ impl<A: Actor + ?Sized> TerminationReason<A> {
     }
 }
 
-impl<A: Actor + ?Sized> Debug for TerminationReason<A>
+impl<A: ActorEndpoint + ?Sized> Debug for TerminationReason<A>
 where
     A::Error: Debug,
 {
@@ -188,15 +188,15 @@ pub enum TerminationKind {
 // `&A::Error` is `Copy` regardless of `A::Error`, so the reason is freely
 // copyable; the manual impls avoid the spurious `A: Copy`/`Clone` bounds a
 // derive would add.
-impl<A: Actor + ?Sized> Copy for StopReason<'_, A> {}
+impl<A: ActorEndpoint + ?Sized> Copy for StopReason<'_, A> {}
 
-impl<A: Actor + ?Sized> Clone for StopReason<'_, A> {
+impl<A: ActorEndpoint + ?Sized> Clone for StopReason<'_, A> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<A: Actor + ?Sized> Debug for StopReason<'_, A>
+impl<A: ActorEndpoint + ?Sized> Debug for StopReason<'_, A>
 where
     A::Error: Debug,
 {
@@ -210,10 +210,9 @@ where
 }
 
 /// The erased work a lifecycle hook produces: the actor's run loop's converter's
-/// [`Erased`](WorkConverter::Erased).
+/// [`Erased`](DispatchWork::Erased).
 #[doc(hidden)]
-pub type ErasedHookWork<'a, A> =
-    <<<A as Actor>::RunLoop as ActorRunLoop<A>>::WorkConverter as WorkConverter>::Erased<'a>;
+pub type ErasedHookWork<'a, A> = <<A as ActorEndpoint>::Work as DispatchWork>::Erased<'a>;
 
 /// A start hook, erased and reduced to a plain function pointer so the derive can
 /// carry it out of a `match_specialize!` arm (where the `OnStartHook` bound is

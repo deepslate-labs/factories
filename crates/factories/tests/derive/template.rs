@@ -1,7 +1,7 @@
 //! `ActorTemplate`: reusable component bundles, with explicit keys overriding
 //! individual members.
 
-use factories::actor::{Actor, StaticOnlyBinder};
+use factories::actor::{Actor, ActorEndpoint, StaticOnlyBinder};
 use factories::runtime::lock::UnguardedLock;
 use factories::runtime::registry::RegistryBinder;
 use factories::runtime::sequential_loop::SequentialRunLoop;
@@ -47,18 +47,20 @@ struct TemplatedOverride;
 
 #[test]
 fn template_supplies_components() {
-    assert_type_eq::<<Templated as Actor>::Channel, TokioMpscActorChannel>();
-    assert_type_eq::<<Templated as Actor>::Error, core::convert::Infallible>();
-    assert_type_eq::<<Templated as Actor>::RuntimeBinder, StaticOnlyBinder>();
+    assert_type_eq::<<Templated as ActorEndpoint>::Channel, TokioMpscActorChannel>();
+    assert_type_eq::<<Templated as ActorEndpoint>::Error, core::convert::Infallible>();
+    assert_type_eq::<<Templated as ActorEndpoint>::RuntimeBinder, StaticOnlyBinder>();
     assert_type_eq::<<Templated as Actor>::LockStrategy, UnguardedLock<Templated>>();
     assert_type_eq::<<Templated as Actor>::RunLoop, SequentialRunLoop<Templated>>();
 }
 
 #[test]
 fn explicit_keys_override_template_members() {
-    assert_type_eq::<<TemplatedOverride as Actor>::Error, CustomError>();
-    assert_type_eq::<<TemplatedOverride as Actor>::RuntimeBinder, RegistryBinder<TemplatedOverride>>(
-    );
+    assert_type_eq::<<TemplatedOverride as ActorEndpoint>::Error, CustomError>();
+    assert_type_eq::<
+        <TemplatedOverride as ActorEndpoint>::RuntimeBinder,
+        RegistryBinder<TemplatedOverride>,
+    >();
     // Untouched members still come from the template.
     assert_type_eq::<<TemplatedOverride as Actor>::LockStrategy, UnguardedLock<TemplatedOverride>>(
     );

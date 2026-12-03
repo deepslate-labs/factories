@@ -3,7 +3,7 @@
 //!
 //! `Defaulted` and `Customized` double as fixtures for the other modules.
 
-use factories::actor::{Actor, MessageHandlerContext, StaticOnlyBinder};
+use factories::actor::{Actor, ActorEndpoint, MessageHandlerContext, StaticOnlyBinder};
 use factories::implement_message_handler;
 use factories::message::Message;
 use factories::runtime::lock::{self, UnguardedLock};
@@ -94,33 +94,33 @@ struct Partially;
 
 #[test]
 fn defaults_are_the_documented_components() {
-    assert_type_eq::<<Defaulted as Actor>::Channel, TokioMpscActorChannel>();
-    assert_type_eq::<<Defaulted as Actor>::Error, core::convert::Infallible>();
-    assert_type_eq::<<Defaulted as Actor>::RuntimeBinder, RegistryBinder<Defaulted>>();
+    assert_type_eq::<<Defaulted as ActorEndpoint>::Channel, TokioMpscActorChannel>();
+    assert_type_eq::<<Defaulted as ActorEndpoint>::Error, core::convert::Infallible>();
+    assert_type_eq::<<Defaulted as ActorEndpoint>::RuntimeBinder, RegistryBinder<Defaulted>>();
     assert_type_eq::<<Defaulted as Actor>::LockStrategy, UnguardedLock<Defaulted>>();
     assert_type_eq::<<Defaulted as Actor>::RunLoop, SequentialRunLoop<Defaulted>>();
 }
 
 #[test]
 fn overrides_replace_components() {
-    assert_type_eq::<<Customized as Actor>::Error, CustomError>();
-    assert_type_eq::<<Customized as Actor>::RuntimeBinder, StaticOnlyBinder>();
+    assert_type_eq::<<Customized as ActorEndpoint>::Error, CustomError>();
+    assert_type_eq::<<Customized as ActorEndpoint>::RuntimeBinder, StaticOnlyBinder>();
     assert_type_eq::<<Customized as Actor>::LockStrategy, UnguardedLock<Customized>>();
     assert_type_eq::<<Customized as Actor>::RunLoop, SequentialRunLoop<Customized>>();
 }
 
 #[test]
 fn partial_overrides_merge_with_defaults() {
-    assert_type_eq::<<Partially as Actor>::Error, CustomError>();
-    assert_type_eq::<<Partially as Actor>::Channel, TokioMpscActorChannel>();
-    assert_type_eq::<<Partially as Actor>::RuntimeBinder, RegistryBinder<Partially>>();
+    assert_type_eq::<<Partially as ActorEndpoint>::Error, CustomError>();
+    assert_type_eq::<<Partially as ActorEndpoint>::Channel, TokioMpscActorChannel>();
+    assert_type_eq::<<Partially as ActorEndpoint>::RuntimeBinder, RegistryBinder<Partially>>();
 }
 
 #[test]
 fn rtti_names() {
-    assert_eq!(<Defaulted as Actor>::RTTI.name(), "Defaulted");
-    assert_eq!(<Customized as Actor>::RTTI.name(), "custom-actor");
-    assert_eq!(<Partially as Actor>::RTTI.name(), "partial");
+    assert_eq!(<Defaulted as ActorEndpoint>::RTTI.name(), "Defaulted");
+    assert_eq!(<Customized as ActorEndpoint>::RTTI.name(), "custom-actor");
+    assert_eq!(<Partially as ActorEndpoint>::RTTI.name(), "partial");
 }
 
 #[tokio::test]

@@ -2,7 +2,7 @@ use crate::actor::defer::DeferQueue;
 use crate::actor::event::EventDriver;
 use crate::actor::handle::WeakActorHandle;
 use crate::actor::state::SharedActorState;
-use crate::actor::work::SendFutureConverter;
+use crate::actor::work::{FutureWorkConverter, SendFutureConverter};
 use crate::actor::{Actor, ActorRunLoop, SerializedDispatch};
 use crate::runtime::loop_support::{self, DeferredSet, StandardDispatchContext, StandardLoop};
 use crate::spawn::SpawnableRunLoop;
@@ -20,13 +20,17 @@ use futures::future::{Either, pending, select};
 /// provider, enabling lock-eliding strategies such as
 /// [`UnguardedLock`](crate::runtime::lock::UnguardedLock).
 ///
-/// The loop ships the [`SendFutureConverter`]: handler work is `Send` (its task
-/// may migrate between executor threads). Dispatches still never overlap.
+/// The loop drives work through any [`FutureWorkConverter`] and declares
+/// [`SendFutureConverter`] as its own. Handler work is `Send`, since the loop's
+/// task may migrate between executor threads. Dispatches still never overlap.
 pub struct SequentialRunLoop<A: Actor + ?Sized> {
     dispatch_context: StandardDispatchContext<A>,
 }
 
-impl<A: Actor<RunLoop = Self> + ?Sized> StandardLoop<A> for SequentialRunLoop<A> {
+impl<A> StandardLoop<A> for SequentialRunLoop<A>
+where
+    A: Actor<RunLoop = Self, DispatchContext = StandardDispatchContext<A>> + ?Sized,
+{
     fn build(
         lock_strategy: A::LockStrategy,
         shared: SharedActorState<A>,
@@ -48,6 +52,7 @@ impl<A: Actor<RunLoop = Self> + ?Sized> StandardLoop<A> for SequentialRunLoop<A>
         A::LockStrategy: Send + Sync,
         A::Error: Send + Sync,
         WeakActorHandle<A>: Send + Sync,
+        A::Work: FutureWorkConverter,
     {
         let ctx = &self.dispatch_context;
         let mut mailbox_open = true;
@@ -152,7 +157,10 @@ unsafe impl<A: Actor<RunLoop = Self> + ?Sized> SerializedDispatch<A> for Sequent
 
 impl<A> SpawnableRunLoop<A> for SequentialRunLoop<A>
 where
-    A: Actor<RunLoop = Self> + Into<A::LockStrategy> + Send,
+    A: Actor<RunLoop = Self, DispatchContext = StandardDispatchContext<A>>
+        + Into<A::LockStrategy>
+        + Send,
+    A::Work: FutureWorkConverter,
     A::LockStrategy: Send + Sync,
     A::Error: Send + Sync + 'static,
 {

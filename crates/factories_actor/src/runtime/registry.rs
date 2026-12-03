@@ -24,7 +24,7 @@
 
 use crate::actor::dispatch::ActorMessageDispatcher;
 use crate::actor::rtti::ActorRtti;
-use crate::actor::{Actor, ActorRuntimeBinder, MessageHandler};
+use crate::actor::{ActorEndpoint, ActorRuntimeBinder, MessageReceiver};
 use crate::message::Message;
 use crate::message::rtti::MessageRtti;
 use alloc::boxed::Box;
@@ -59,12 +59,12 @@ impl DynamicHandlerRegistration {
     pub const fn new<A, M>() -> Self
     where
         M: Message,
-        A: MessageHandler<M>,
+        A: MessageReceiver<M>,
     {
         Self {
             actor: A::RTTI,
             message: M::RTTI,
-            dispatcher: <A as MessageHandler<M>>::DISPATCHER.into_dispatcher(),
+            dispatcher: <A as MessageReceiver<M>>::DISPATCHER.into_dispatcher(),
         }
     }
 
@@ -106,15 +106,15 @@ impl DynamicHandlerRegistration {
 /// Register an actor's message handler for dynamic dispatch.
 ///
 /// Place this at module level next to the
-/// [`MessageHandler`](crate::actor::MessageHandler) impl:
+/// [`MessageReceiver`](crate::actor::MessageReceiver) impl:
 ///
 /// ```ignore
-/// impl MessageHandler<Greet> for Greeter { /* ... */ }
+/// impl MessageReceiver<Greet> for Greeter { /* ... */ }
 /// register_dynamic_handler!(Greeter, Greet);
 /// ```
 ///
 /// The registered dispatcher is the pair's
-/// [`MessageHandler::DISPATCHER`](crate::actor::MessageHandler::DISPATCHER),
+/// [`MessageReceiver::DISPATCHER`](crate::actor::MessageReceiver::DISPATCHER),
 /// so everything checked at its declaration site carries over. Registration
 /// happens at binary load; the handler becomes bindable once the
 /// [`dispatch_registry`](crate::runtime::registry::dispatch_registry) is built.
@@ -387,14 +387,14 @@ impl ActorDispatchTable {
 /// The binder resolves its actor's [`ActorDispatchTable`] once at construction,
 /// triggering the registry build if it hasn't happened yet. Binding afterwards
 /// never touches global state.
-pub struct RegistryBinder<A: Actor + ?Sized> {
+pub struct RegistryBinder<A: ActorEndpoint + ?Sized> {
     /// The actor's dispatch table; `None` if the actor has no registered
     /// dynamic handlers.
     table: Option<&'static ActorDispatchTable>,
     _actor: PhantomData<fn(&A)>,
 }
 
-impl<A: Actor + ?Sized> RegistryBinder<A> {
+impl<A: ActorEndpoint + ?Sized> RegistryBinder<A> {
     /// Create a binder for `A`, building the global registry if this is the
     /// first construction.
     ///
@@ -414,21 +414,21 @@ impl<A: Actor + ?Sized> RegistryBinder<A> {
     }
 }
 
-impl<A: Actor + ?Sized> Default for RegistryBinder<A> {
+impl<A: ActorEndpoint + ?Sized> Default for RegistryBinder<A> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<A: Actor + ?Sized> Clone for RegistryBinder<A> {
+impl<A: ActorEndpoint + ?Sized> Clone for RegistryBinder<A> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<A: Actor + ?Sized> Copy for RegistryBinder<A> {}
+impl<A: ActorEndpoint + ?Sized> Copy for RegistryBinder<A> {}
 
-impl<A: Actor + ?Sized> Debug for RegistryBinder<A> {
+impl<A: ActorEndpoint + ?Sized> Debug for RegistryBinder<A> {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RegistryBinder")
             .field("table", &self.table)
@@ -439,10 +439,10 @@ impl<A: Actor + ?Sized> Debug for RegistryBinder<A> {
 // SAFETY: The table is resolved by `A`'s RTTI identity and only ever contains
 //         dispatchers registered for `A`: `DynamicHandlerRegistration`'s
 //         constructors tie dispatcher, actor and message together and carry
-//         the declaration-site demand proof (`MessageHandler::DISPATCHER`) or
+//         the declaration-site demand proof (`MessageReceiver::DISPATCHER`) or
 //         the equivalent `from_raw` contract. `bind` looks entries up by the
 //         message's registry-assigned ID, so type coherence holds per message.
-unsafe impl<A: Actor + ?Sized> ActorRuntimeBinder for RegistryBinder<A> {
+unsafe impl<A: ActorEndpoint + ?Sized> ActorRuntimeBinder for RegistryBinder<A> {
     fn bind(&self, message: &MessageRtti) -> Option<ActorMessageDispatcher> {
         self.table?.bind(message)
     }
@@ -457,8 +457,10 @@ mod tests {
     };
     use crate::actor::event::DefaultMailboxDriver;
     use crate::actor::handle::TypedActorHandle;
-    use crate::actor::work::{SendFutureConverter, WorkConverter, into_work};
-    use crate::actor::{ActorRunLoop, ActorRunLoopDispatchContext, LockStrategy, StaticOnlyBinder};
+    use crate::actor::work::{DispatchWork, SendFutureConverter, into_work};
+    use crate::actor::{
+        Actor, ActorRunLoop, ActorRunLoopDispatchContext, LockStrategy, StaticOnlyBinder,
+    };
     use crate::message::envelope::MessageEnvelope;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -486,10 +488,10 @@ mod tests {
         out: *mut (),
     ) {
         DISPATCH_A_CALLS.fetch_add(1, Ordering::Relaxed);
-        let erased: <SendFutureConverter as WorkConverter>::Erased<'ctx> =
+        let erased: <SendFutureConverter as DispatchWork>::Erased<'ctx> =
             into_work::<SendFutureConverter, _>(async {});
         unsafe {
-            out.cast::<<SendFutureConverter as WorkConverter>::Erased<'ctx>>()
+            out.cast::<<SendFutureConverter as DispatchWork>::Erased<'ctx>>()
                 .write(erased)
         };
     }
@@ -500,10 +502,10 @@ mod tests {
         out: *mut (),
     ) {
         DISPATCH_B_CALLS.fetch_add(1, Ordering::Relaxed);
-        let erased: <SendFutureConverter as WorkConverter>::Erased<'ctx> =
+        let erased: <SendFutureConverter as DispatchWork>::Erased<'ctx> =
             into_work::<SendFutureConverter, _>(async {});
         unsafe {
-            out.cast::<<SendFutureConverter as WorkConverter>::Erased<'ctx>>()
+            out.cast::<<SendFutureConverter as DispatchWork>::Erased<'ctx>>()
                 .write(erased)
         };
     }
@@ -515,7 +517,7 @@ mod tests {
             DispatchedActorMessageContext::of(MessageEnvelope::new(message, None));
 
         let mut slot =
-            core::mem::MaybeUninit::<<SendFutureConverter as WorkConverter>::Erased<'_>>::uninit();
+            core::mem::MaybeUninit::<<SendFutureConverter as DispatchWork>::Erased<'_>>::uninit();
 
         // SAFETY: The context is the table actor's real dispatch context type,
         //         the envelope carries the message type the dispatcher was
@@ -600,16 +602,21 @@ mod tests {
     crate::declare_actor_rtti!(TABLE_ACTOR_RTTI, TableActor);
 
     // SAFETY: The RTTI is declared for exactly this type.
-    unsafe impl Actor for TableActor {
+    unsafe impl ActorEndpoint for TableActor {
         const RTTI: &'static ActorRtti = TABLE_ACTOR_RTTI;
 
         type Channel = TableActorChannel;
         type Error = ();
         type RuntimeBinder = StaticOnlyBinder;
-        type LockStrategy = TableActorLock;
-        type RunLoop = TableActorLoop;
         type TypedHandle = TypedActorHandle<Self>;
         type SharedData = ();
+        type DispatchContext = <TableActorLoop as ActorRunLoop<Self>>::DispatchContext;
+        type Work = <TableActorLoop as ActorRunLoop<Self>>::WorkConverter;
+    }
+
+    impl Actor for TableActor {
+        type LockStrategy = TableActorLock;
+        type RunLoop = TableActorLoop;
         type EventDriver = DefaultMailboxDriver;
     }
 

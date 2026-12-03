@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex};
 
 use factories::actor::channel::ActorChannelSendable;
-use factories::actor::{Actor, ActorContext};
+use factories::actor::{Actor, ActorContext, ActorEndpoint};
 use factories::capture::{CAPTURE_SINK, CaptureEvent, CaptureSink};
 use factories::runtime::lock::UnguardedLock;
 use factories::runtime::sequential_loop::SequentialRunLoop;
@@ -89,7 +89,7 @@ impl Downstream {
 #[derive(Actor)]
 #[actor(lock = UnguardedLock<Self>, run_loop = SequentialRunLoop<Self>)]
 struct Upstream {
-    downstream: <Downstream as Actor>::TypedHandle,
+    downstream: <Downstream as ActorEndpoint>::TypedHandle,
 }
 
 #[factories::messages]

@@ -17,7 +17,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
-use crate::actor::Actor;
+use crate::actor::ActorEndpoint;
 use crate::actor::lifecycle::TerminationKind;
 use crate::actor::state::SharedActorState;
 use crate::actor::supervision::ActorId;
@@ -106,7 +106,7 @@ crate::declare_extension!(
 /// Emit a [`CaptureEvent::Spawned`] for `shared`'s actor, if the mesh is captured.
 ///
 /// Called from the run loop once the actor reaches `Running`.
-pub(crate) fn record_spawned<A: Actor + ?Sized>(shared: &SharedActorState<A>) {
+pub(crate) fn record_spawned<A: ActorEndpoint + ?Sized>(shared: &SharedActorState<A>) {
     if let Some(sink) = shared.capture_sink() {
         let id = shared.next_capture_event_id();
         let origin = shared.capture_birth();
@@ -123,7 +123,7 @@ pub(crate) fn record_spawned<A: Actor + ?Sized>(shared: &SharedActorState<A>) {
 ///
 /// Called from the run loop's stop path (clean / failed) and the terminal drop
 /// guard (abort); the reason is read from the recorded termination outcome.
-pub(crate) fn record_died<A: Actor + ?Sized>(shared: &SharedActorState<A>) {
+pub(crate) fn record_died<A: ActorEndpoint + ?Sized>(shared: &SharedActorState<A>) {
     if let Some(sink) = shared.capture_sink() {
         let id = shared.next_capture_event_id();
         let reason = shared
@@ -198,7 +198,7 @@ pub(crate) fn current_frame() -> Option<CaptureFrame> {
 /// Record the message being dispatched (if the mesh is captured) and wrap the
 /// handler future so that, while it runs, *this* actor is the current frame -
 /// so any send or spawn it makes is attributed to it and to this message.
-pub fn instrument_handler<A: Actor + ?Sized, F: Future<Output = ()>>(
+pub fn instrument_handler<A: ActorEndpoint + ?Sized, F: Future<Output = ()>>(
     shared: &SharedActorState<A>,
     stamp: CaptureStamp,
     message_type: &'static str,

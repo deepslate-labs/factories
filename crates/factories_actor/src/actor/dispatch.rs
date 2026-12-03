@@ -1,4 +1,4 @@
-use crate::actor::work::WorkConverter;
+use crate::actor::work::DispatchWork;
 #[cfg(feature = "tracing")]
 use crate::message::envelope::EnvelopeType;
 use crate::message::envelope::MessageEnvelope;
@@ -9,7 +9,7 @@ use core::mem::MaybeUninit;
 ///
 /// The dispatcher acquires the lock and builds the acquire-then-handle work, then
 /// writes that work - its actor's run loop's
-/// [`WorkConverter::Erased`](crate::actor::work::WorkConverter::Erased) - into
+/// [`WorkConverter::Erased`](crate::actor::work::DispatchWork::Erased) - into
 /// `*out`. `out` points at uninitialized storage the caller
 /// ([`DispatchedActorMessage::dispatch_onto_loop`]) has allocated as exactly that
 /// concrete type. It is a thin `*mut ()` so this signature stays uniform across
@@ -63,7 +63,7 @@ impl ActorMessageDispatcher {
 
     /// Invoke the dispatcher: it acquires the lock, builds the acquire-then-handle
     /// work, and writes that work (the actor's converter's
-    /// [`Erased`](crate::actor::work::WorkConverter::Erased)) into `*out`.
+    /// [`Erased`](crate::actor::work::DispatchWork::Erased)) into `*out`.
     ///
     /// # Safety
     /// - `dispatch_context` must have been constructed from a reference to the
@@ -103,7 +103,7 @@ unsafe impl Sync for ActorMessageDispatcher {}
 ///
 /// Values of this type are produced by
 /// [`declare_static_async_dispatcher!`](crate::declare_static_async_dispatcher) and live as
-/// the [`crate::actor::MessageHandler::DISPATCHER`] associated const.
+/// the [`crate::actor::MessageReceiver::DISPATCHER`] associated const.
 pub struct StaticDispatcher<A: ?Sized, M: ?Sized> {
     dispatcher: ActorMessageDispatcher,
     _types: PhantomData<(fn(&A), fn(&M))>,
@@ -141,7 +141,7 @@ impl<A: ?Sized, M: ?Sized> core::fmt::Debug for StaticDispatcher<A, M> {
     }
 }
 
-/// Declare the [`crate::actor::MessageHandler::DISPATCHER`] constant for an
+/// Declare the [`crate::actor::MessageReceiver::DISPATCHER`] constant for an
 /// actor/message pair.
 ///
 /// `$producer` is the handler's work producer: a callable
@@ -159,8 +159,7 @@ macro_rules! declare_static_async_dispatcher {
             message_context: $crate::actor::dispatch::DispatchedActorMessageContext,
             out: *mut (),
         ) {
-            type RunLoop = <$actor as $crate::actor::Actor>::RunLoop;
-            type Converter = <RunLoop as $crate::actor::ActorRunLoop<$actor>>::WorkConverter;
+            type Converter = <$actor as $crate::actor::ActorEndpoint>::Work;
             type Mode = <$actor as $crate::actor::MessageHandler<$message>>::AccessMode;
 
             fn __factories_run_handler<'__rt>(
@@ -178,7 +177,7 @@ macro_rules! declare_static_async_dispatcher {
             //         only invoked with the dispatch context of `$actor`'s run loop.
             let dispatch_context = unsafe {
                 dispatch_context
-                    .cast_as::<<RunLoop as $crate::actor::ActorRunLoop<$actor>>::DispatchContext>()
+                    .cast_as::<<$actor as $crate::actor::ActorEndpoint>::DispatchContext>()
             };
 
             // The whole dispatch as one future: acquire the lock, build the
@@ -230,7 +229,7 @@ macro_rules! declare_static_async_dispatcher {
                 }
 
                 span.instrument(
-                    <$actor as $crate::actor::Actor>::RTTI.name(),
+                    <$actor as $crate::actor::ActorEndpoint>::RTTI.name(),
                     __factories_actor_id,
                     <$message as $crate::message::Message>::RTTI.name(),
                     work,
@@ -251,7 +250,7 @@ macro_rules! declare_static_async_dispatcher {
             //         The slot is uninitialized, so a plain write (no drop of the
             //         prior contents) is correct.
             unsafe {
-                out.cast::<<Converter as $crate::actor::work::WorkConverter>::Erased<'ctx>>()
+                out.cast::<<Converter as $crate::actor::work::DispatchWork>::Erased<'ctx>>()
                     .write(erased);
             }
         }
@@ -363,7 +362,9 @@ macro_rules! implement_message_handler {
     (@build $actor:ty, $message:ty, $access:ty, |$ctx:ident| $body:expr) => {
         impl $crate::actor::MessageHandler<$message> for $actor {
             type AccessMode = $access;
+        }
 
+        impl $crate::actor::MessageReceiver<$message> for $actor {
             const DISPATCHER:
                 $crate::actor::dispatch::StaticDispatcher<$actor, $message> =
                 $crate::declare_static_async_dispatcher!($actor, $message, |$ctx| $body);
@@ -386,7 +387,7 @@ impl DispatchedActorMessage {
     /// The dispatcher must be able to dispatch the envelope in `context` to the
     /// actor this message will be delivered to, erasing it through that actor's
     /// run loop's [`WorkConverter`](crate::actor::ActorRunLoop::WorkConverter).
-    /// Dispatchers obtained from [`crate::actor::MessageHandler::DISPATCHER`] or a
+    /// Dispatchers obtained from [`crate::actor::MessageReceiver::DISPATCHER`] or a
     /// [`crate::actor::ActorRuntimeBinder`] uphold this by their own contracts.
     pub const unsafe fn new(
         dispatcher: ActorMessageDispatcher,
@@ -408,30 +409,26 @@ impl DispatchedActorMessage {
         (self.dispatcher, self.context)
     }
 
-    /// Dispatch the message onto the actor loop, yielding the run loop's work
-    /// (its converter's [`Erased`](crate::actor::work::WorkConverter::Erased)) -
-    /// for the standard loops, a `Send` future the loop drives.
+    /// Invokes the dispatcher with `dispatch_context` and returns the work it
+    /// produced, which is the [`Erased`](DispatchWork::Erased) of `A`'s
+    /// [`Work`](crate::actor::ActorEndpoint::Work).
     ///
-    /// This is the building block for hand-rolled run loops: the opaque work cell
-    /// stays internal (built and unpacked here, synchronously), and the caller
-    /// gets the converter's typed work with its real bounds intact.
+    /// For an actor on a standard loop the work is a `Send` future the loop
+    /// drives. An endpoint that is never spawned calls this from its channel
+    /// and receives whatever its dispatchers write, such as an encoded frame.
     ///
     /// # Safety
-    /// `A` must be the target type the actor message was bound for - the
-    /// dispatcher then packed `A`'s converter's `Erased`, so recovering it as that
-    /// type is sound. (A mismatched `A` is type confusion.)
+    /// `A` must be the endpoint the message was bound for. The dispatcher
+    /// wrote `A`'s work, and reading it back as another type is type
+    /// confusion.
     ///
-    /// In addition to that must this method be called in an appropriate dispatch context. For most
-    /// actors this means in the actor dispatch loop, unless pass through messaging is enabled
-    /// for the actor.
-    pub unsafe fn dispatch_onto_loop<'ctx, A: crate::actor::Actor + ?Sized>(
+    /// The call must also happen where `A`'s dispatchers may run. For a
+    /// spawned actor that is its run loop.
+    pub unsafe fn dispatch_onto_loop<'ctx, A: crate::actor::ActorEndpoint + ?Sized>(
         self,
-        dispatch_context: &'ctx <A::RunLoop as crate::actor::ActorRunLoop<A>>::DispatchContext,
-    ) -> <<A::RunLoop as crate::actor::ActorRunLoop<A>>::WorkConverter as WorkConverter>::Erased<'ctx>
-    {
-        type Erased<'c, A> = <<<A as crate::actor::Actor>::RunLoop as crate::actor::ActorRunLoop<
-            A,
-        >>::WorkConverter as WorkConverter>::Erased<'c>;
+        dispatch_context: &'ctx A::DispatchContext,
+    ) -> <A::Work as DispatchWork>::Erased<'ctx> {
+        type Erased<'c, A> = <<A as crate::actor::ActorEndpoint>::Work as DispatchWork>::Erased<'c>;
 
         let (dispatcher, message_context) = self.into_parts();
 

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use factories::actor::defer::DeferHandle;
 use factories::actor::lifecycle::StopReason;
-use factories::actor::{Actor, ActorContext};
+use factories::actor::{Actor, ActorContext, ActorEndpoint};
 use factories::message::Message;
 use factories::runtime::concurrent_loop::ConcurrentRunLoop;
 use factories::runtime::lock::UnguardedLock;
@@ -152,7 +152,7 @@ macro_rules! scenarios {
 
             use factories::actor::state::LifecycleState;
 
-            async fn spawn() -> <$actor as Actor>::TypedHandle {
+            async fn spawn() -> <$actor as ActorEndpoint>::TypedHandle {
                 let handle = ActorLauncher::default()
                     .spawn_ready(&TokioTaskSpawner::current(), $actor { pending: None })
                     .await

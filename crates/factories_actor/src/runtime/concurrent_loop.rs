@@ -2,7 +2,7 @@ use crate::actor::defer::DeferQueue;
 use crate::actor::event::EventDriver;
 use crate::actor::handle::WeakActorHandle;
 use crate::actor::state::SharedActorState;
-use crate::actor::work::SendFutureConverter;
+use crate::actor::work::{FutureWorkConverter, SendFutureConverter};
 use crate::actor::{Actor, ActorRunLoop};
 use crate::runtime::loop_support::{self, DeferredSet, StandardDispatchContext, StandardLoop};
 use crate::spawn::SpawnableRunLoop;
@@ -18,13 +18,17 @@ use futures::stream::FuturesUnordered;
 /// the loop keeps pulling. Dispatch (lock acquisition) is serialized through the
 /// driver so acquisition order matches the order the driver yields messages.
 ///
-/// The loop ships the [`SendFutureConverter`]: handler work is `Send`, since its
+/// The loop drives work through any [`FutureWorkConverter`] and declares
+/// [`SendFutureConverter`] as its own. Handler work is `Send`, since the loop's
 /// task may migrate between executor threads.
 pub struct ConcurrentRunLoop<A: Actor + ?Sized> {
     dispatch_context: StandardDispatchContext<A>,
 }
 
-impl<A: Actor<RunLoop = Self> + ?Sized> StandardLoop<A> for ConcurrentRunLoop<A> {
+impl<A> StandardLoop<A> for ConcurrentRunLoop<A>
+where
+    A: Actor<RunLoop = Self, DispatchContext = StandardDispatchContext<A>> + ?Sized,
+{
     fn build(
         lock_strategy: A::LockStrategy,
         shared: SharedActorState<A>,
@@ -47,6 +51,7 @@ impl<A: Actor<RunLoop = Self> + ?Sized> StandardLoop<A> for ConcurrentRunLoop<A>
         A::LockStrategy: Send + Sync,
         A::Error: Send + Sync,
         WeakActorHandle<A>: Send + Sync,
+        A::Work: FutureWorkConverter,
     {
         let ctx = &self.dispatch_context;
         let mut mailbox_open = true;
@@ -139,7 +144,10 @@ impl<A: Actor<RunLoop = Self> + ?Sized> ActorRunLoop<A> for ConcurrentRunLoop<A>
 
 impl<A> SpawnableRunLoop<A> for ConcurrentRunLoop<A>
 where
-    A: Actor<RunLoop = Self> + Into<A::LockStrategy> + Send,
+    A: Actor<RunLoop = Self, DispatchContext = StandardDispatchContext<A>>
+        + Into<A::LockStrategy>
+        + Send,
+    A::Work: FutureWorkConverter,
     A::LockStrategy: Send + Sync,
     A::Error: Send + Sync + 'static,
 {

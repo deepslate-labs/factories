@@ -72,7 +72,7 @@ impl Display for ActorId {
 /// The signal pushed into a watcher's mailbox when a watched actor terminates.
 ///
 /// Delivered as an ordinary message; handle it with a
-/// [`MessageHandler<Terminated>`](crate::actor::MessageHandler). It carries the
+/// [`MessageReceiver<Terminated>`](crate::actor::MessageReceiver). It carries the
 /// watcher-chosen `tag` (its correlation key) plus the watched actor's identity
 /// and error-free [`TerminationKind`].
 #[derive(Debug)]

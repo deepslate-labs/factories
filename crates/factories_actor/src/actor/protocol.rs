@@ -15,8 +15,8 @@
 //! and runs the handler. There are two ways to obtain that table, and they
 //! produce the *same* table (hence the same handle type):
 //!
-//! - **From a typed handle** (`A: MessageHandler<M>` for each message): read
-//!   `<A as MessageHandler<M>>::DISPATCHER`. Compile-time, no registry.
+//! - **From a typed handle** (`A: MessageReceiver<M>` for each message): read
+//!   `<A as MessageReceiver<M>>::DISPATCHER`. Compile-time, no registry.
 //! - **From an erased handle**: ask the actor's runtime binder per message RTTI
 //!   ([`ActorHandle::bind_dispatcher`]). If every message binds the table is
 //!   complete; if any fails, construction fails.

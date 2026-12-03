@@ -4,18 +4,18 @@ use crate::actor::rtti::ActorRtti;
 use crate::actor::state::{ActorStatus, SharedActorState};
 use crate::actor::supervision::{ActorId, Subscription};
 use crate::actor::task::ActorTaskHandle;
-use crate::actor::{Actor, ActorRuntimeBinder};
+use crate::actor::{ActorEndpoint, ActorRuntimeBinder};
 use crate::message::rtti::MessageRtti;
 use core::fmt::{Debug, Formatter};
 
-pub(crate) struct ActorIdentity<A: Actor + ?Sized> {
+pub(crate) struct ActorIdentity<A: ActorEndpoint + ?Sized> {
     pub rtti: &'static ActorRtti,
     pub channel: A::Channel,
     pub binder: A::RuntimeBinder,
     pub status: ActorStatus<A>,
 }
 
-impl<A: Actor + ?Sized> ActorIdentity<A> {
+impl<A: ActorEndpoint + ?Sized> ActorIdentity<A> {
     /// Create a new actor identity pointing to the given channel.
     pub const fn new(
         channel: A::Channel,
@@ -51,7 +51,7 @@ pub(crate) trait AnyActorIdentity: Debug {
     fn remove_subscriptions(&self, watcher: ActorId);
 }
 
-impl<A: Actor + ?Sized> AnyActorIdentity for ActorIdentity<A> {
+impl<A: ActorEndpoint + ?Sized> AnyActorIdentity for ActorIdentity<A> {
     fn rtti(&self) -> &'static ActorRtti {
         self.rtti
     }
@@ -77,7 +77,7 @@ impl<A: Actor + ?Sized> AnyActorIdentity for ActorIdentity<A> {
     }
 }
 
-impl<A: Actor + ?Sized> Debug for ActorIdentity<A> {
+impl<A: ActorEndpoint + ?Sized> Debug for ActorIdentity<A> {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ActorIdentity")
             .field("rtti", &(&raw const self.rtti))

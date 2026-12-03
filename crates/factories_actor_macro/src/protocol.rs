@@ -44,7 +44,7 @@ impl ProtocolMessage {
         quote!(#[cfg(not(all(#(#predicates),*)))])
     }
 
-    /// The helper trait standing in for `MessageHandler<M>` in bounds when
+    /// The helper trait standing in for `MessageReceiver<M>` in bounds when
     /// the message is gated (see [`protocol`]).
     fn speaks_ident(&self, trait_ident: &Ident) -> Ident {
         format_ident!("__{}Speaks_{}", trait_ident, self.method)
@@ -150,15 +150,15 @@ pub fn protocol(attrs: TokenStream, input: ItemTrait) -> TokenStream {
         }
     });
 
-    // The bounds both impls demand: `MessageHandler<M>` per message. Stable Rust
+    // The bounds both impls demand: `MessageReceiver<M>` per message. Stable Rust
     // has no attributes on `where` predicates, so a gated message is bounded
-    // through a helper trait instead, which *is* `MessageHandler<M>` (as a
+    // through a helper trait instead, which *is* `MessageReceiver<M>` (as a
     // supertrait, so the impls still get the bound elaborated) under the gate
     // and an empty, always-implemented trait outside it.
     let handler_bounds = messages.iter().map(|m| {
         let msg = &m.message;
         if m.cfgs.is_empty() {
-            quote!(#actor::MessageHandler<#msg>)
+            quote!(#actor::MessageReceiver<#msg>)
         } else {
             let speaks = m.speaks_ident(trait_ident);
             quote!(#speaks)
@@ -173,9 +173,9 @@ pub fn protocol(attrs: TokenStream, input: ItemTrait) -> TokenStream {
         quote! {
             #(#cfg_attrs)* #(#cfgs)*
             #[allow(non_camel_case_types)]
-            trait #speaks: #actor::MessageHandler<#msg> {}
+            trait #speaks: #actor::MessageReceiver<#msg> {}
             #(#cfg_attrs)* #(#cfgs)*
-            impl<__T: #actor::MessageHandler<#msg>> #speaks for __T {}
+            impl<__T: #actor::MessageReceiver<#msg>> #speaks for __T {}
 
             #(#cfg_attrs)* #not_cfg
             #[allow(non_camel_case_types)]
@@ -204,14 +204,14 @@ pub fn protocol(attrs: TokenStream, input: ItemTrait) -> TokenStream {
         let msg = &m.message;
         let cfgs = &m.cfgs;
         let slot = &m.method;
-        quote!(#(#cfgs)* #slot: <#actor_ty as #actor::MessageHandler<#msg>>::DISPATCHER.into_dispatcher(),)
+        quote!(#(#cfgs)* #slot: <#actor_ty as #actor::MessageReceiver<#msg>>::DISPATCHER.into_dispatcher(),)
     });
     let (erase, send_sync_bounds) = match locality {
         Locality::Shared => (
             quote!(erase_type),
             quote!(
-                <#actor_ty as #actor::Actor>::Channel: ::core::marker::Send + ::core::marker::Sync,
-                <#actor_ty as #actor::Actor>::Error: ::core::marker::Send + ::core::marker::Sync,
+                <#actor_ty as #actor::ActorEndpoint>::Channel: ::core::marker::Send + ::core::marker::Sync,
+                <#actor_ty as #actor::ActorEndpoint>::Error: ::core::marker::Send + ::core::marker::Sync,
             ),
         ),
         Locality::Local => (quote!(erase_type_local), TokenStream::new()),
@@ -258,7 +258,7 @@ pub fn protocol(attrs: TokenStream, input: ItemTrait) -> TokenStream {
         #(#cfg_attrs)*
         impl<__A> #trait_ident for #handle::TypedActorHandle<__A>
         where
-            __A: #actor::Actor #(+ #handler_bounds_typed)*,
+            __A: #actor::ActorEndpoint #(+ #handler_bounds_typed)*,
             Self: ::core::marker::Sized,
             #self_pred
         {
@@ -285,7 +285,7 @@ pub fn protocol(attrs: TokenStream, input: ItemTrait) -> TokenStream {
         impl<__H> ::core::convert::From<__H> for #handle_ident
         where
             __H: #handle::DerivedHandle,
-            #actor_ty: #actor::Actor #(+ #handler_bounds)*,
+            #actor_ty: #actor::ActorEndpoint #(+ #handler_bounds)*,
             #send_sync_bounds
         {
             fn from(__handle: __H) -> Self {

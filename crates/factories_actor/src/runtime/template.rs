@@ -31,13 +31,13 @@ use crate::actor::Actor;
 /// }
 /// ```
 pub trait ActorTemplate {
-    /// The [`Actor::Channel`] to use.
+    /// The [`ActorEndpoint::Channel`](crate::actor::ActorEndpoint::Channel) to use.
     type Channel;
 
-    /// The [`Actor::Error`] to use.
+    /// The [`ActorEndpoint::Error`](crate::actor::ActorEndpoint::Error) to use.
     type Error;
 
-    /// The [`Actor::RuntimeBinder`] to use.
+    /// The [`ActorEndpoint::RuntimeBinder`](crate::actor::ActorEndpoint::RuntimeBinder) to use.
     type RuntimeBinder<A: Actor>;
 
     /// The [`Actor::LockStrategy`] to use.
