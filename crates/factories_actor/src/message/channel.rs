@@ -50,6 +50,28 @@ impl<T: Message> AnswerSender<T> {
             }
         }
     }
+
+    /// Returns `true` if the asking party no longer waits for the answer.
+    ///
+    /// An answer sent after that is returned by [`send`](Self::send).
+    pub fn is_closed(&self) -> bool {
+        match self {
+            #[cfg(feature = "tokio-answer")]
+            AnswerSender::Tokio(tokio) => tokio.is_closed(),
+            #[cfg(not(any(feature = "tokio-answer")))]
+            AnswerSender::Never(_) => unreachable!(),
+        }
+    }
+
+    /// Waits until the asking party no longer waits for the answer.
+    pub async fn closed(&mut self) {
+        match self {
+            #[cfg(feature = "tokio-answer")]
+            AnswerSender::Tokio(tokio) => tokio.closed().await,
+            #[cfg(not(any(feature = "tokio-answer")))]
+            AnswerSender::Never(_) => unreachable!(),
+        }
+    }
 }
 
 impl<T: Message> AnswerReceiver<T> {
@@ -132,6 +154,26 @@ mod tests {
         let (tx, rx) = super::answer_channel::<Ping>();
         tx.send(42).expect("receiver alive");
         assert_eq!(rx.blocking_recv(), Some(42));
+    }
+
+    #[test]
+    fn sender_is_closed_once_receiver_dropped() {
+        let (tx, rx) = super::answer_channel::<Ping>();
+        assert!(!tx.is_closed());
+
+        drop(rx);
+        assert!(tx.is_closed());
+    }
+
+    #[test]
+    fn closed_resolves_once_receiver_dropped() {
+        let (mut tx, rx) = super::answer_channel::<Ping>();
+        let mut closed = core::pin::pin!(tx.closed());
+        let mut cx = core::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(closed.as_mut().poll(&mut cx).is_pending());
+
+        drop(rx);
+        assert!(closed.as_mut().poll(&mut cx).is_ready());
     }
 
     #[test]
