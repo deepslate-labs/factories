@@ -1,4 +1,4 @@
-use crate::actor::Actor;
+use crate::actor::ActorEndpoint;
 use core::any::TypeId;
 use factories_rtti::SendSyncRtti;
 
@@ -15,11 +15,16 @@ pub struct ActorRtti {
 }
 
 impl ActorRtti {
-    /// Create a new actor RTTI.
+    /// Creates the RTTI of the actor type `T`.
+    ///
+    /// Two values compare equal if they were created for the same `T`, so the
+    /// value may be built wherever `T` is known, including the associated
+    /// const of a generic impl.
     ///
     /// # Safety
-    /// The caller must ensure that the provided RTTI actually matches the actor types.
-    pub const unsafe fn new_named<T: Actor + 'static>(
+    /// `channel_rtti` and `error_rtti` must describe `T`'s channel and error
+    /// types.
+    pub const unsafe fn new_named<T: ActorEndpoint + 'static>(
         name: &'static str,
         channel_rtti: ChannelRtti,
         error_rtti: SendSyncRtti,
@@ -55,16 +60,11 @@ impl ActorRtti {
     pub const fn error(&self) -> SendSyncRtti {
         self.error_rtti
     }
-
-    /// Retrieve the identity of this RTTI.
-    pub fn identity(&self) -> usize {
-        core::ptr::from_ref(self).addr()
-    }
 }
 
 impl PartialEq for ActorRtti {
     fn eq(&self, other: &Self) -> bool {
-        self.identity() == other.identity()
+        self.type_id == other.type_id
     }
 }
 
@@ -105,11 +105,11 @@ macro_rules! declare_actor_rtti {
         pub const $name: &'static $crate::actor::rtti::ActorRtti = const {
             const CHANNEL_RTTI: $crate::actor::rtti::ChannelRtti =
                 $crate::actor::rtti::ChannelRtti::new($crate::factories_rtti::create_send_sync_rtti!(
-                    <$type as $crate::actor::Actor>::Channel
+                    <$type as $crate::actor::ActorEndpoint>::Channel
                 ));
 
             const ERROR_RTTI: $crate::factories_rtti::SendSyncRtti =
-                $crate::factories_rtti::create_send_sync_rtti!(<$type as $crate::actor::Actor>::Error);
+                $crate::factories_rtti::create_send_sync_rtti!(<$type as $crate::actor::ActorEndpoint>::Error);
 
             static VALUE: $crate::actor::rtti::ActorRtti = unsafe {
                 $crate::actor::rtti::ActorRtti::new_named::<$type>(

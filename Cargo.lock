@@ -282,6 +282,7 @@ dependencies = [
  "factories_actor",
  "factories_capture_codec",
  "factories_capture_sink",
+ "factories_remote",
  "futures",
  "tokio",
 ]
@@ -371,6 +372,15 @@ name = "factories_extension"
 version = "0.1.0"
 dependencies = [
  "factories_rtti",
+]
+
+[[package]]
+name = "factories_remote"
+version = "0.1.0"
+dependencies = [
+ "critical-section",
+ "factories_actor",
+ "tokio",
 ]
 
 [[package]]

@@ -6,10 +6,10 @@ use crate::actor::channel::{
 use crate::actor::dispatch::{DispatchedActorMessage, DispatchedActorMessageContext};
 use crate::actor::identity::{ActorIdentity, AnyActorIdentity};
 use crate::actor::rtti::ActorRtti;
-use crate::actor::state::SharedActorState;
+use crate::actor::state::{ActorStatus, SharedActorState};
 use crate::actor::supervision::{ActorId, Subscription, Terminated, WatchDeliveryPolicy};
 use crate::actor::task::ActorTaskHandle;
-use crate::actor::{Actor, MessageHandler};
+use crate::actor::{ActorEndpoint, MessageReceiver};
 use crate::message::Message;
 use crate::message::channel::{AnswerReceiver, AnswerSender};
 use crate::message::envelope::MessageEnvelope;
@@ -21,23 +21,23 @@ use core::future::{Future, IntoFuture};
 use core::marker::PhantomData;
 use thiserror::Error;
 
-pub struct TypedActorHandle<A: Actor + ?Sized>(Arc<ActorIdentity<A>>);
+pub struct TypedActorHandle<A: ActorEndpoint + ?Sized>(Arc<ActorIdentity<A>>);
 
 // Manual impls so the handle stays clonable / debuggable even when `A: !Clone`,
 // and works for unsized `A` (the handle only holds `A`'s associated types).
-impl<A: Actor + ?Sized> Clone for TypedActorHandle<A> {
+impl<A: ActorEndpoint + ?Sized> Clone for TypedActorHandle<A> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
 }
 
-impl<A: Actor + ?Sized> core::fmt::Debug for TypedActorHandle<A> {
+impl<A: ActorEndpoint + ?Sized> core::fmt::Debug for TypedActorHandle<A> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_tuple("TypedActorHandle").field(&self.0).finish()
     }
 }
 
-impl<A: Actor + ?Sized> TypedActorHandle<A> {
+impl<A: ActorEndpoint + ?Sized> TypedActorHandle<A> {
     /// Assemble an actor handle from its parts.
     ///
     /// This is the layer-0 entry point used by the actor builder internally and
@@ -52,9 +52,13 @@ impl<A: Actor + ?Sized> TypedActorHandle<A> {
         Self(Arc::new(ActorIdentity::new(channel, binder, shared)))
     }
 
-    /// Access the shared state of this actor (lifecycle, failure error, task).
-    pub fn state(&self) -> &SharedActorState<A> {
-        &self.0.shared
+    /// Observe this actor's lifecycle and outcome.
+    ///
+    /// Clone the [`ActorStatus`] to keep observing after the handle is gone
+    /// (e.g. drop the last handle, then await
+    /// [`wait_for_terminal`](ActorStatus::wait_for_terminal)).
+    pub fn status(&self) -> &ActorStatus<A> {
+        &self.0.status
     }
 
     /// Downgrade to a non-owning [`WeakActorHandle`].
@@ -67,13 +71,13 @@ impl<A: Actor + ?Sized> TypedActorHandle<A> {
 
     /// Watch `watched`: when it terminates, a [`Terminated`] signal is pushed
     /// into *this* actor's mailbox (handled by its
-    /// [`MessageHandler<Terminated>`]), carrying `tag` as the correlation key.
+    /// [`MessageReceiver<Terminated>`]), carrying `tag` as the correlation key.
     ///
     /// Unidirectional and non-owning: the watch keeps neither actor alive (this
     /// actor is held weakly on the watched side).
     pub fn watch(&self, watched: &impl ActorHandle, tag: u64)
     where
-        A: MessageHandler<Terminated> + 'static,
+        A: MessageReceiver<Terminated> + 'static,
         A::Channel: Send + Sync,
         A::Error: Send + Sync,
     {
@@ -82,7 +86,7 @@ impl<A: Actor + ?Sized> TypedActorHandle<A> {
 
     /// Watch `watched`: when it terminates, a [`Terminated`] signal is pushed
     /// into *this* actor's mailbox according to the configured policy
-    /// (handled by its [`MessageHandler<Terminated>`]), carrying `tag` as the
+    /// (handled by its [`MessageReceiver<Terminated>`]), carrying `tag` as the
     /// correlation key.
     ///
     /// Unidirectional and non-owning: the watch keeps neither actor alive (this
@@ -93,13 +97,13 @@ impl<A: Actor + ?Sized> TypedActorHandle<A> {
         tag: u64,
         delivery_policy: WatchDeliveryPolicy,
     ) where
-        A: MessageHandler<Terminated> + 'static,
+        A: MessageReceiver<Terminated> + 'static,
         A::Channel: Send + Sync,
         A::Error: Send + Sync,
     {
         register_watch::<A>(
             self.downgrade().erase(),
-            self.state().id(),
+            self.status().id(),
             watched,
             tag,
             delivery_policy,
@@ -109,7 +113,7 @@ impl<A: Actor + ?Sized> TypedActorHandle<A> {
     /// Stop watching `watched`: remove every subscription this actor registered
     /// on it. Idempotent; a no-op if not watching (or already fired).
     pub fn unwatch(&self, watched: &impl ActorHandle) {
-        unregister_watch(self.state().id(), watched);
+        unregister_watch(self.status().id(), watched);
     }
 
     /// Type erase the actor handle into an untyped local handle.
@@ -125,8 +129,8 @@ impl<A: Actor + ?Sized> TypedActorHandle<A> {
     pub fn erase_type(self) -> AnyActorHandle
     where
         A: 'static,
-        <A as Actor>::Channel: Send + Sync,
-        <A as Actor>::Error: Send + Sync,
+        <A as ActorEndpoint>::Channel: Send + Sync,
+        <A as ActorEndpoint>::Error: Send + Sync,
     {
         let this = self.0 as Arc<dyn AnyActorIdentity + Send + Sync>;
         AnyActorHandle(this)
@@ -144,9 +148,9 @@ impl<A: Actor + ?Sized> TypedActorHandle<A> {
         answer_sender: Option<AnswerSender<M>>,
     ) -> impl ActorChannelSendable<'_>
     where
-        A: MessageHandler<M>,
+        A: MessageReceiver<M>,
     {
-        let dispatcher = <A as MessageHandler<M>>::DISPATCHER.into_dispatcher();
+        let dispatcher = <A as MessageReceiver<M>>::DISPATCHER.into_dispatcher();
 
         // SAFETY: The dispatcher is `A`'s declaration-checked static dispatcher
         //         for `M`, and the envelope is constructed from an `M` right here.
@@ -163,7 +167,7 @@ impl<A: Actor + ?Sized> TypedActorHandle<A> {
     /// Send a message to the actor without expecting a reply.
     pub fn tell<M: Message>(&self, message: M) -> impl ActorChannelSendable<'_>
     where
-        A: MessageHandler<M>,
+        A: MessageReceiver<M>,
     {
         self.prepare_send(message, None)
     }
@@ -172,7 +176,7 @@ impl<A: Actor + ?Sized> TypedActorHandle<A> {
     #[cfg(feature = "tokio-answer")]
     pub fn ask<M: Message>(&self, message: M) -> AskSendable<'_, M, impl ActorChannelSendable<'_>>
     where
-        A: MessageHandler<M>,
+        A: MessageReceiver<M>,
     {
         let (answer_sender, answer_receiver) = crate::message::channel::answer_channel();
 
@@ -195,7 +199,7 @@ impl<A: Actor + ?Sized> TypedActorHandle<A> {
         message: M,
     ) -> MessageCall<impl Calling<Output = Result<M::Answer, AskError>> + use<'_, A, M>>
     where
-        A: MessageHandler<M>,
+        A: MessageReceiver<M>,
         M::Answer: Send,
     {
         let handle = self;
@@ -218,7 +222,7 @@ impl<A: Actor + ?Sized> TypedActorHandle<A> {
         message: M,
     ) -> LocalMessageCall<impl LocalCalling<Output = Result<M::Answer, AskError>> + use<'_, A, M>>
     where
-        A: MessageHandler<M>,
+        A: MessageReceiver<M>,
     {
         let handle = self;
         LocalMessageCall(PreparedCall {
@@ -235,9 +239,9 @@ impl<A: Actor + ?Sized> TypedActorHandle<A> {
 /// to a strong [`TypedActorHandle`] while one still exists, but never keeps the
 /// actor alive by itself. This is what an actor hands out to be watched, and what
 /// backs [`ActorContext::weak_ref`](crate::actor::ActorContext)-style access.
-pub struct WeakActorHandle<A: Actor + ?Sized>(Weak<ActorIdentity<A>>);
+pub struct WeakActorHandle<A: ActorEndpoint + ?Sized>(Weak<ActorIdentity<A>>);
 
-impl<A: Actor + ?Sized> WeakActorHandle<A> {
+impl<A: ActorEndpoint + ?Sized> WeakActorHandle<A> {
     /// Create a dangling weak handle.
     ///
     /// This handle can never be upgraded.
@@ -278,9 +282,9 @@ pub(crate) fn register_watch<A>(
     tag: u64,
     delivery_policy: WatchDeliveryPolicy,
 ) where
-    A: MessageHandler<Terminated> + ?Sized,
+    A: MessageReceiver<Terminated> + ?Sized,
 {
-    let dispatcher = <A as MessageHandler<Terminated>>::DISPATCHER.into_dispatcher();
+    let dispatcher = <A as MessageReceiver<Terminated>>::DISPATCHER.into_dispatcher();
     let subscription = Subscription::new(watcher, watcher_id, dispatcher, tag, delivery_policy);
     // `identity()` (the sealed `ActorHandleBase`) is crate-internal, so the
     // `Subscription` type never appears in a public signature.
@@ -293,13 +297,13 @@ pub(crate) fn unregister_watch(watcher_id: ActorId, watched: &impl ActorHandle) 
     watched.identity().remove_subscriptions(watcher_id);
 }
 
-impl<A: Actor + ?Sized> Clone for WeakActorHandle<A> {
+impl<A: ActorEndpoint + ?Sized> Clone for WeakActorHandle<A> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
 }
 
-impl<A: Actor + ?Sized> core::fmt::Debug for WeakActorHandle<A>
+impl<A: ActorEndpoint + ?Sized> core::fmt::Debug for WeakActorHandle<A>
 where
     Weak<ActorIdentity<A>>: core::fmt::Debug,
 {
@@ -450,7 +454,7 @@ pub trait LocalCalling: sealed::Sealed + IntoFuture {
 /// awaited without boxing. `tell`/`blocking_*` build their own differently
 /// shaped sends from the retained handle and message.
 #[cfg(feature = "tokio-answer")]
-struct PreparedCall<'a, A: Actor + ?Sized, M: Message, C> {
+struct PreparedCall<'a, A: ActorEndpoint + ?Sized, M: Message, C> {
     handle: &'a TypedActorHandle<A>,
     message: M,
     ask_gen: C,
@@ -459,7 +463,7 @@ struct PreparedCall<'a, A: Actor + ?Sized, M: Message, C> {
 #[cfg(feature = "tokio-answer")]
 impl<'a, A, M, C, Fut> IntoFuture for PreparedCall<'a, A, M, C>
 where
-    A: Actor + MessageHandler<M> + ?Sized,
+    A: ActorEndpoint + MessageReceiver<M> + ?Sized,
     M: Message,
     C: FnOnce(M) -> Fut,
     Fut: Future<Output = Result<M::Answer, AskError>> + 'a,
@@ -473,12 +477,12 @@ where
 }
 
 #[cfg(feature = "tokio-answer")]
-impl<A: Actor + ?Sized, M: Message, C> sealed::Sealed for PreparedCall<'_, A, M, C> {}
+impl<A: ActorEndpoint + ?Sized, M: Message, C> sealed::Sealed for PreparedCall<'_, A, M, C> {}
 
 #[cfg(feature = "tokio-answer")]
 impl<'a, A, M, C, Fut> Calling for PreparedCall<'a, A, M, C>
 where
-    A: Actor + MessageHandler<M> + ?Sized,
+    A: ActorEndpoint + MessageReceiver<M> + ?Sized,
     M: Message,
     C: FnOnce(M) -> Fut,
     Fut: Future<Output = Result<M::Answer, AskError>> + Send + 'a,
@@ -507,7 +511,7 @@ where
 #[cfg(feature = "tokio-answer")]
 impl<'a, A, M, C, Fut> LocalCalling for PreparedCall<'a, A, M, C>
 where
-    A: Actor + MessageHandler<M> + ?Sized,
+    A: ActorEndpoint + MessageReceiver<M> + ?Sized,
     M: Message,
     C: FnOnce(M) -> Fut,
     Fut: Future<Output = Result<M::Answer, AskError>> + 'a,
@@ -671,7 +675,7 @@ impl AnyLocalActorHandle {
     }
 }
 
-impl<A: Actor + ?Sized> From<TypedActorHandle<A>> for AnyLocalActorHandle
+impl<A: ActorEndpoint + ?Sized> From<TypedActorHandle<A>> for AnyLocalActorHandle
 where
     A: 'static,
 {
@@ -704,7 +708,7 @@ impl AnyActorHandle {
     }
 }
 
-impl<A: Actor + ?Sized> From<TypedActorHandle<A>> for AnyActorHandle
+impl<A: ActorEndpoint + ?Sized> From<TypedActorHandle<A>> for AnyActorHandle
 where
     A: 'static,
     A::Channel: Send + Sync,
@@ -730,7 +734,7 @@ trait ActorHandleBase {
     fn identity(&self) -> &Arc<Self::ActorIdentity>;
 }
 
-impl<A: Actor + ?Sized> ActorHandleBase for TypedActorHandle<A> {
+impl<A: ActorEndpoint + ?Sized> ActorHandleBase for TypedActorHandle<A> {
     type ActorIdentity = ActorIdentity<A>;
 
     fn identity(&self) -> &Arc<Self::ActorIdentity> {
@@ -768,7 +772,7 @@ pub trait ActorHandle: ActorHandleBase {
     ///
     /// This only succeeds if this handle actually points to an actor of
     /// type A.
-    fn downcast<A: Actor>(&self) -> Option<TypedActorHandle<A>> {
+    fn downcast<A: ActorEndpoint>(&self) -> Option<TypedActorHandle<A>> {
         if self.rtti() != A::RTTI {
             return None;
         }
@@ -854,13 +858,13 @@ where
 #[doc(hidden)]
 pub trait DerivedHandle {
     /// The actor this handle talks to.
-    type Actor: Actor + ?Sized;
+    type Actor: ActorEndpoint + ?Sized;
 
     /// Recover the underlying typed handle.
     fn into_typed_handle(self) -> TypedActorHandle<Self::Actor>;
 }
 
-impl<A: Actor + ?Sized> DerivedHandle for TypedActorHandle<A> {
+impl<A: ActorEndpoint + ?Sized> DerivedHandle for TypedActorHandle<A> {
     type Actor = A;
 
     fn into_typed_handle(self) -> TypedActorHandle<A> {

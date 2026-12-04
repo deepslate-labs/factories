@@ -21,7 +21,10 @@ use factories_actor::actor::lifecycle::StopReason;
 use factories_actor::actor::rtti::ActorRtti;
 use factories_actor::actor::supervision::Terminated;
 use factories_actor::actor::work::IntoRunLoopWork;
-use factories_actor::actor::{Actor, ActorContext, ActorRunLoop, MessageHandler, StaticOnlyBinder};
+use factories_actor::actor::{
+    Actor, ActorContext, ActorEndpoint, ActorRunLoop, MessageHandler, MessageReceiver,
+    StaticOnlyBinder,
+};
 use factories_actor::runtime::lock::{self, UnguardedLock};
 use factories_actor::runtime::sequential_loop::SequentialRunLoop;
 use factories_actor::runtime::tokio::{TokioMpscActorChannel, TokioTaskSpawner};
@@ -170,16 +173,21 @@ struct Pinged;
 declare_actor_rtti!(PINGED_RTTI, Pinged);
 
 // SAFETY: The RTTI is declared for exactly this type.
-unsafe impl Actor for Pinged {
+unsafe impl ActorEndpoint for Pinged {
     const RTTI: &'static ActorRtti = PINGED_RTTI;
 
     type Channel = TokioMpscActorChannel;
     type Error = core::convert::Infallible;
     type RuntimeBinder = StaticOnlyBinder;
-    type LockStrategy = UnguardedLock<Pinged>;
-    type RunLoop = SequentialRunLoop<Pinged>;
     type TypedHandle = TypedActorHandle<Self>;
     type SharedData = ();
+    type DispatchContext = <SequentialRunLoop<Pinged> as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <SequentialRunLoop<Pinged> as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for Pinged {
+    type LockStrategy = UnguardedLock<Pinged>;
+    type RunLoop = SequentialRunLoop<Pinged>;
     type EventDriver = DefaultMailboxDriver;
 
     fn on_start<'a>(
@@ -204,7 +212,9 @@ declare_message!(Ping, ());
 
 impl MessageHandler<Ping> for Pinged {
     type AccessMode = lock::Exclusive;
+}
 
+impl MessageReceiver<Ping> for Pinged {
     const DISPATCHER: StaticDispatcher<Pinged, Ping> =
         declare_static_async_dispatcher!(Pinged, Ping, |ctx| async move {
             let (_guard, _message, answer) = ctx.into_parts();
@@ -225,16 +235,21 @@ struct Cycle;
 declare_actor_rtti!(CYCLE_RTTI, Cycle);
 
 // SAFETY: The RTTI is declared for exactly this type.
-unsafe impl Actor for Cycle {
+unsafe impl ActorEndpoint for Cycle {
     const RTTI: &'static ActorRtti = CYCLE_RTTI;
 
     type Channel = TokioMpscActorChannel;
     type Error = core::convert::Infallible;
     type RuntimeBinder = StaticOnlyBinder;
-    type LockStrategy = UnguardedLock<Cycle>;
-    type RunLoop = SequentialRunLoop<Cycle>;
     type TypedHandle = TypedActorHandle<Self>;
     type SharedData = ();
+    type DispatchContext = <SequentialRunLoop<Cycle> as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <SequentialRunLoop<Cycle> as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for Cycle {
+    type LockStrategy = UnguardedLock<Cycle>;
+    type RunLoop = SequentialRunLoop<Cycle>;
     type EventDriver = DefaultMailboxDriver;
 }
 
@@ -249,7 +264,7 @@ async fn lifecycle_emits_hook_spans_and_events() {
         .expect("init");
 
     // Drive the actor to a clean termination so the stop hook + stopped event fire.
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     drop(handle);
     state.wait_for_terminal().await;
 
@@ -291,22 +306,29 @@ struct Watcher;
 declare_actor_rtti!(WATCHER_RTTI, Watcher);
 
 // SAFETY: The RTTI is declared for exactly this type.
-unsafe impl Actor for Watcher {
+unsafe impl ActorEndpoint for Watcher {
     const RTTI: &'static ActorRtti = WATCHER_RTTI;
 
     type Channel = TokioMpscActorChannel;
     type Error = core::convert::Infallible;
     type RuntimeBinder = StaticOnlyBinder;
-    type LockStrategy = UnguardedLock<Watcher>;
-    type RunLoop = SequentialRunLoop<Watcher>;
     type TypedHandle = TypedActorHandle<Self>;
     type SharedData = ();
+    type DispatchContext = <SequentialRunLoop<Watcher> as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <SequentialRunLoop<Watcher> as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for Watcher {
+    type LockStrategy = UnguardedLock<Watcher>;
+    type RunLoop = SequentialRunLoop<Watcher>;
     type EventDriver = DefaultMailboxDriver;
 }
 
 impl MessageHandler<Terminated> for Watcher {
     type AccessMode = lock::Exclusive;
+}
 
+impl MessageReceiver<Terminated> for Watcher {
     const DISPATCHER: StaticDispatcher<Watcher, Terminated> =
         declare_static_async_dispatcher!(Watcher, Terminated, |ctx| async move {
             drop(ctx);
@@ -329,7 +351,7 @@ async fn terminated_delivery_emits_event() {
 
     watcher.watch(&watched, 1);
 
-    let watched_state = watched.state().clone();
+    let watched_state = watched.status().clone();
     drop(watched);
     watched_state.wait_for_terminal().await;
 
@@ -350,16 +372,21 @@ struct Fragile;
 declare_actor_rtti!(FRAGILE_RTTI, Fragile);
 
 // SAFETY: The RTTI is declared for exactly this type.
-unsafe impl Actor for Fragile {
+unsafe impl ActorEndpoint for Fragile {
     const RTTI: &'static ActorRtti = FRAGILE_RTTI;
 
     type Channel = TokioMpscActorChannel;
     type Error = Kaboom;
     type RuntimeBinder = StaticOnlyBinder;
-    type LockStrategy = UnguardedLock<Fragile>;
-    type RunLoop = SequentialRunLoop<Fragile>;
     type TypedHandle = TypedActorHandle<Self>;
     type SharedData = ();
+    type DispatchContext = <SequentialRunLoop<Fragile> as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <SequentialRunLoop<Fragile> as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for Fragile {
+    type LockStrategy = UnguardedLock<Fragile>;
+    type RunLoop = SequentialRunLoop<Fragile>;
     type EventDriver = DefaultMailboxDriver;
 }
 
@@ -369,7 +396,9 @@ declare_message!(Detonate, ());
 
 impl MessageHandler<Detonate> for Fragile {
     type AccessMode = lock::Exclusive;
+}
 
+impl MessageReceiver<Detonate> for Fragile {
     const DISPATCHER: StaticDispatcher<Fragile, Detonate> =
         declare_static_async_dispatcher!(Fragile, Detonate, |ctx| async move {
             let actor_cx = ctx.actor_context();
@@ -390,9 +419,9 @@ async fn failing_handler_span_records_error_type() {
         .spawn_ready(&spawner, Fragile)
         .await
         .expect("init");
-    let id = handle.state().id().as_usize().to_string();
+    let id = handle.status().id().as_usize().to_string();
 
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     handle.ask(Detonate).exchange().await.expect("ask");
     state.wait_for_terminal().await;
 
@@ -428,7 +457,7 @@ async fn successful_handler_span_has_no_error() {
         .spawn_ready(&spawner, Pinged)
         .await
         .expect("init");
-    let id = handle.state().id().as_usize().to_string();
+    let id = handle.status().id().as_usize().to_string();
 
     handle.ask(Ping).exchange().await.expect("ask");
 
@@ -453,16 +482,21 @@ struct Doomed;
 declare_actor_rtti!(DOOMED_RTTI, Doomed);
 
 // SAFETY: The RTTI is declared for exactly this type.
-unsafe impl Actor for Doomed {
+unsafe impl ActorEndpoint for Doomed {
     const RTTI: &'static ActorRtti = DOOMED_RTTI;
 
     type Channel = TokioMpscActorChannel;
     type Error = core::convert::Infallible;
     type RuntimeBinder = StaticOnlyBinder;
-    type LockStrategy = UnguardedLock<Doomed>;
-    type RunLoop = SequentialRunLoop<Doomed>;
     type TypedHandle = TypedActorHandle<Self>;
     type SharedData = ();
+    type DispatchContext = <SequentialRunLoop<Doomed> as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <SequentialRunLoop<Doomed> as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for Doomed {
+    type LockStrategy = UnguardedLock<Doomed>;
+    type RunLoop = SequentialRunLoop<Doomed>;
     type EventDriver = DefaultMailboxDriver;
 }
 
@@ -472,7 +506,9 @@ declare_message!(Boom, ());
 
 impl MessageHandler<Boom> for Doomed {
     type AccessMode = lock::Exclusive;
+}
 
+impl MessageReceiver<Boom> for Doomed {
     const DISPATCHER: StaticDispatcher<Doomed, Boom> =
         declare_static_async_dispatcher!(Doomed, Boom, |_ctx| async move {
             panic!("boom");
@@ -489,7 +525,7 @@ async fn panicking_handler_emits_panicked_stopped_event() {
         .await
         .expect("init");
 
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     handle.tell(Boom).send().await.expect("tell");
 
     // The handler panic is captured; the loop runs the stop path and emits the
@@ -510,16 +546,21 @@ struct StopBombed;
 declare_actor_rtti!(STOP_BOMBED_RTTI, StopBombed);
 
 // SAFETY: The RTTI is declared for exactly this type.
-unsafe impl Actor for StopBombed {
+unsafe impl ActorEndpoint for StopBombed {
     const RTTI: &'static ActorRtti = STOP_BOMBED_RTTI;
 
     type Channel = TokioMpscActorChannel;
     type Error = core::convert::Infallible;
     type RuntimeBinder = StaticOnlyBinder;
-    type LockStrategy = UnguardedLock<StopBombed>;
-    type RunLoop = SequentialRunLoop<StopBombed>;
     type TypedHandle = TypedActorHandle<Self>;
     type SharedData = ();
+    type DispatchContext = <SequentialRunLoop<StopBombed> as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <SequentialRunLoop<StopBombed> as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for StopBombed {
+    type LockStrategy = UnguardedLock<StopBombed>;
+    type RunLoop = SequentialRunLoop<StopBombed>;
     type EventDriver = DefaultMailboxDriver;
 
     fn on_stop<'a>(
@@ -541,7 +582,7 @@ async fn panicking_stop_hook_emits_error_event_with_message() {
         .await
         .expect("init");
 
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     drop(handle);
     state.wait_for_terminal().await;
 
@@ -569,7 +610,7 @@ async fn message_handler_span_carries_actor_and_message_fields() {
         .spawn_ready(&spawner, Pinged)
         .await
         .expect("init");
-    let id = handle.state().id().as_usize().to_string();
+    let id = handle.status().id().as_usize().to_string();
 
     handle.ask(Ping).exchange().await.expect("ask");
 
@@ -646,5 +687,75 @@ async fn message_handler_span_parents_to_the_call_site() {
     assert!(
         parented,
         "the handler span must be parented to the send-site span"
+    );
+}
+
+// An actor that defers work from its start hook.
+struct Deferring;
+
+declare_actor_rtti!(DEFERRING_RTTI, Deferring);
+
+// SAFETY: The RTTI is declared for exactly this type.
+unsafe impl ActorEndpoint for Deferring {
+    const RTTI: &'static ActorRtti = DEFERRING_RTTI;
+
+    type Channel = TokioMpscActorChannel;
+    type Error = core::convert::Infallible;
+    type RuntimeBinder = StaticOnlyBinder;
+    type TypedHandle = TypedActorHandle<Self>;
+    type SharedData = ();
+    type DispatchContext = <SequentialRunLoop<Deferring> as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <SequentialRunLoop<Deferring> as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for Deferring {
+    type LockStrategy = UnguardedLock<Deferring>;
+    type RunLoop = SequentialRunLoop<Deferring>;
+    type EventDriver = DefaultMailboxDriver;
+
+    fn on_start<'a>(
+        &'a mut self,
+        cx: ActorContext<'a, Self>,
+    ) -> impl IntoRunLoopWork<<Self::RunLoop as ActorRunLoop<Self>>::WorkConverter> + 'a {
+        // Deferred from inside the hook future, i.e. under its span.
+        async move {
+            cx.defer(async {});
+        }
+    }
+}
+
+#[tokio::test]
+async fn deferred_work_runs_under_a_child_of_the_deferring_span() {
+    install_subscriber();
+    let spawner = TokioTaskSpawner::current();
+
+    let handle = ActorLauncher::default()
+        .spawn_ready(&spawner, Deferring)
+        .await
+        .expect("init");
+    // Graceful: the stop waits for the deferred work.
+    let state = handle.status().clone();
+    drop(handle);
+    state.wait_for_terminal().await;
+
+    let records = records_for("Deferring");
+    let on_start = records
+        .iter()
+        .find(|r| r.is_span && r.name == "factories.on_start")
+        .expect("a start-hook span");
+    let deferred = records
+        .iter()
+        .find(|r| r.is_span && r.name == "factories.deferred")
+        .expect("a deferred-work span");
+
+    assert_eq!(deferred.level, Level::TRACE);
+    assert_eq!(
+        deferred.parent,
+        Some(on_start.id),
+        "parented to the span the work was deferred from"
+    );
+    assert_eq!(
+        deferred.field("actor.id"),
+        Some(state.id().as_usize().to_string().as_str())
     );
 }

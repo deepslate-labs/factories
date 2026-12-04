@@ -1,4 +1,4 @@
-use crate::actor::Actor;
+use crate::actor::ActorEndpoint;
 use crate::actor::extension::ExtensionSet;
 use crate::actor::lifecycle::{CapturedPanic, TerminationKind, TerminationReason};
 use crate::actor::supervision::{ActorId, Subscription};
@@ -109,13 +109,13 @@ impl LifecycleState {
 /// Holds the lifecycle state of an actor plus the waker of a single waiter
 /// awaiting the departure from [`LifecycleState::Starting`].
 #[derive(Debug, Default)]
-pub struct LifecycleCell {
+pub(crate) struct LifecycleCell {
     state: AtomicU8,
     waiters: WakerSet,
 }
 
 impl LifecycleCell {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: AtomicU8::new(LifecycleState::Starting as u8),
             waiters: WakerSet::new(),
@@ -123,14 +123,14 @@ impl LifecycleCell {
     }
 
     /// The current lifecycle state.
-    pub fn current(&self) -> LifecycleState {
+    pub(crate) fn current(&self) -> LifecycleState {
         LifecycleState::from_raw(self.state.load(Ordering::Acquire))
     }
 
     /// Transition from `Starting` to `Running`.
     ///
     /// No-op if the state is not `Starting` (the actor may already be dead).
-    pub fn transition_running(&self) {
+    pub(crate) fn transition_running(&self) {
         let _ = self.state.compare_exchange(
             LifecycleState::Starting as u8,
             LifecycleState::Running as u8,
@@ -147,7 +147,7 @@ impl LifecycleCell {
     /// and leaves it alone.
     ///
     /// No-op from `Stopping` or `Dead`, idempotent.
-    pub fn transition_draining(&self) {
+    pub(crate) fn transition_draining(&self) {
         for from in [LifecycleState::Running, LifecycleState::Starting] {
             let taken = self.state.compare_exchange(
                 from as u8,
@@ -167,7 +167,7 @@ impl LifecycleCell {
     ///
     /// No-op otherwise (the actor may already be dead, or never left
     /// `Starting` because init/start failed).
-    pub fn transition_stopping(&self) {
+    pub(crate) fn transition_stopping(&self) {
         for from in [LifecycleState::Running, LifecycleState::Draining] {
             let taken = self.state.compare_exchange(
                 from as u8,
@@ -182,14 +182,14 @@ impl LifecycleCell {
     }
 
     /// Transition to `Dead`. Terminal and idempotent.
-    pub fn transition_dead(&self) {
+    pub(crate) fn transition_dead(&self) {
         self.state
             .store(LifecycleState::Dead as u8, Ordering::Release);
         self.waiters.wake_all();
     }
 
     /// Wait until the state reaches the terminal `Dead`.
-    pub fn wait_for_terminal(&self) -> impl Future<Output = ()> + '_ {
+    pub(crate) fn wait_for_terminal(&self) -> impl Future<Output = ()> + '_ {
         core::future::poll_fn(move |cx| {
             if self.current() == LifecycleState::Dead {
                 return Poll::Ready(());
@@ -208,7 +208,7 @@ impl LifecycleCell {
     }
 
     /// Wait until the state leaves `Starting` and return the observed state.
-    pub fn wait_leave_starting(&self) -> impl Future<Output = LifecycleState> + '_ {
+    pub(crate) fn wait_leave_starting(&self) -> impl Future<Output = LifecycleState> + '_ {
         core::future::poll_fn(move |cx| {
             let state = self.current();
             if state != LifecycleState::Starting {
@@ -229,7 +229,7 @@ impl LifecycleCell {
     }
 }
 
-struct InnerSharedActorState<A: Actor + ?Sized> {
+struct InnerSharedActorState<A: ActorEndpoint + ?Sized> {
     id: ActorId,
     reason: OnceCell<TerminationReason<A>>,
     lifecycle: LifecycleCell,
@@ -261,7 +261,7 @@ struct InnerSharedActorState<A: Actor + ?Sized> {
     capture_birth: OnceCell<Option<crate::capture::CaptureFrame>>,
 }
 
-impl<A: Actor + ?Sized> InnerSharedActorState<A> {
+impl<A: ActorEndpoint + ?Sized> InnerSharedActorState<A> {
     fn new(extensions: ExtensionSet) -> Self {
         Self {
             id: ActorId::new(),
@@ -279,7 +279,7 @@ impl<A: Actor + ?Sized> InnerSharedActorState<A> {
     }
 }
 
-impl<A: Actor + ?Sized> Debug for InnerSharedActorState<A>
+impl<A: ActorEndpoint + ?Sized> Debug for InnerSharedActorState<A>
 where
     A::Error: Debug,
     A::SharedData: Debug,
@@ -296,11 +296,11 @@ where
 }
 
 /// State shared between the identity and run loop.
-pub struct SharedActorState<A: Actor + ?Sized> {
+pub struct SharedActorState<A: ActorEndpoint + ?Sized> {
     inner: Arc<InnerSharedActorState<A>>,
 }
 
-impl<A: Actor + ?Sized> SharedActorState<A> {
+impl<A: ActorEndpoint + ?Sized> SharedActorState<A> {
     /// Create the shared state, seeding it with the extensions injected at spawn
     /// (empty for an actor with none). The set is frozen here for the actor's life.
     pub fn new(extensions: ExtensionSet) -> Self {
@@ -335,7 +335,7 @@ impl<A: Actor + ?Sized> SharedActorState<A> {
     /// Record that the actor was aborted (task abort, or a panic that escaped
     /// capture). No-op if an outcome is already recorded; this is the
     /// [`DeadOnDropGuard`]'s fallback for the paths that record nothing else.
-    pub fn mark_aborted(&self) {
+    pub(crate) fn mark_aborted(&self) {
         let _ = self.inner.reason.set(TerminationReason::Aborted);
     }
 
@@ -440,7 +440,7 @@ impl<A: Actor + ?Sized> SharedActorState<A> {
     }
 
     /// The actor's user-defined shared data
-    /// ([`Actor::SharedData`]).
+    /// ([`ActorEndpoint::SharedData`]).
     pub fn shared_data(&self) -> &A::SharedData {
         &self.inner.shared_data
     }
@@ -494,7 +494,7 @@ impl<A: Actor + ?Sized> SharedActorState<A> {
     /// Request a clean stop: transition to `Draining` (from `Running`, or from
     /// `Starting` for a request made by the start hook). No-op once stopping or
     /// dead; idempotent.
-    pub fn transition_draining(&self) {
+    pub(crate) fn transition_draining(&self) {
         self.inner.lifecycle.transition_draining();
     }
 
@@ -515,7 +515,7 @@ impl<A: Actor + ?Sized> SharedActorState<A> {
     }
 
     /// Transition to `Dead`. Terminal and idempotent.
-    pub fn transition_dead(&self) {
+    pub(crate) fn transition_dead(&self) {
         self.inner.lifecycle.transition_dead();
     }
 
@@ -543,7 +543,7 @@ impl<A: Actor + ?Sized> SharedActorState<A> {
     }
 }
 
-impl<A: Actor + ?Sized> Clone for SharedActorState<A> {
+impl<A: ActorEndpoint + ?Sized> Clone for SharedActorState<A> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -551,7 +551,7 @@ impl<A: Actor + ?Sized> Clone for SharedActorState<A> {
     }
 }
 
-impl<A: Actor + ?Sized> Debug for SharedActorState<A>
+impl<A: ActorEndpoint + ?Sized> Debug for SharedActorState<A>
 where
     Arc<InnerSharedActorState<A>>: Debug,
 {
@@ -562,12 +562,102 @@ where
     }
 }
 
+/// Read-only view of an actor's lifecycle and outcome, as handed out by its
+/// handles ([`TypedActorHandle::status`](crate::actor::handle::TypedActorHandle::status)).
+///
+/// Owned and independent of the handle: clone it, drop the last handle and
+/// still await the actor's death. It neither keeps the actor alive nor drives
+/// its lifecycle - that stays with whoever owns the [`SharedActorState`] (the
+/// assembler and the run loop).
+pub struct ActorStatus<A: ActorEndpoint + ?Sized> {
+    shared: SharedActorState<A>,
+}
+
+impl<A: ActorEndpoint + ?Sized> ActorStatus<A> {
+    pub(crate) const fn new(shared: SharedActorState<A>) -> Self {
+        Self { shared }
+    }
+
+    /// The full shared state behind this view.
+    pub(crate) fn shared(&self) -> &SharedActorState<A> {
+        &self.shared
+    }
+
+    /// This actor's process-unique, never-reused identity.
+    pub fn id(&self) -> ActorId {
+        self.shared.id()
+    }
+
+    /// The current lifecycle state of the actor.
+    pub fn lifecycle(&self) -> LifecycleState {
+        self.shared.lifecycle()
+    }
+
+    /// The recorded termination reason, if any.
+    pub fn termination_reason(&self) -> Option<&TerminationReason<A>> {
+        self.shared.termination_reason()
+    }
+
+    /// The error the actor failed with, if its recorded reason is
+    /// [`Failed`](TerminationReason::Failed).
+    pub fn failed_error(&self) -> Option<&A::Error> {
+        self.shared.failed_error()
+    }
+
+    /// Whether a failure or captured panic is recorded.
+    pub fn is_compromised(&self) -> bool {
+        self.shared.is_compromised()
+    }
+
+    /// Wait until the lifecycle leaves `Starting` and return the observed state.
+    pub fn wait_leave_starting(&self) -> impl Future<Output = LifecycleState> + '_ {
+        self.shared.wait_leave_starting()
+    }
+
+    /// Wait until the lifecycle reaches the terminal `Dead`.
+    ///
+    /// Any number of observers may await this concurrently; all are woken when
+    /// the actor dies. Resolves immediately if the actor is already dead.
+    pub fn wait_for_terminal(&self) -> impl Future<Output = ()> + '_ {
+        self.shared.wait_for_terminal()
+    }
+
+    /// The actor's user-defined shared data ([`ActorEndpoint::SharedData`]).
+    pub fn shared_data(&self) -> &A::SharedData {
+        self.shared.shared_data()
+    }
+
+    /// The set of type-erased extensions injected at spawn.
+    pub fn extensions(&self) -> &ExtensionSet {
+        self.shared.extensions()
+    }
+}
+
+impl<A: ActorEndpoint + ?Sized> Clone for ActorStatus<A> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl<A: ActorEndpoint + ?Sized> Debug for ActorStatus<A>
+where
+    SharedActorState<A>: Debug,
+{
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ActorStatus")
+            .field("shared", &self.shared)
+            .finish()
+    }
+}
+
 /// Guard that transitions an actor's lifecycle to `Dead` when dropped.
-pub struct DeadOnDropGuard<A: Actor + ?Sized> {
+pub struct DeadOnDropGuard<A: ActorEndpoint + ?Sized> {
     state: SharedActorState<A>,
 }
 
-impl<A: Actor + ?Sized> Drop for DeadOnDropGuard<A> {
+impl<A: ActorEndpoint + ?Sized> Drop for DeadOnDropGuard<A> {
     fn drop(&mut self) {
         // Record the fallback outcome before the terminal transition, so
         // observers of `Dead` always see *some* reason. A clean drain, a
@@ -597,7 +687,7 @@ impl<A: Actor + ?Sized> Drop for DeadOnDropGuard<A> {
     }
 }
 
-impl<A: Actor + ?Sized> Debug for DeadOnDropGuard<A> {
+impl<A: ActorEndpoint + ?Sized> Debug for DeadOnDropGuard<A> {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DeadOnDropGuard").finish()
     }

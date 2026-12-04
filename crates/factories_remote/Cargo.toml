@@ -1,0 +1,15 @@
+[package]
+name = "factories_remote"
+version = "0.1.0"
+edition = "2024"
+description = "Actors reached through a transport: the endpoint side of factories."
+
+[dependencies]
+factories_actor = { workspace = true }
+
+[dev-dependencies]
+factories_actor = { workspace = true, features = ["tokio-runtime", "tokio-answer"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync"] }
+# Tests run on std targets; provide the critical-section implementation that
+# `factories_sync`'s default backend expects the final binary to supply.
+critical-section = { workspace = true, features = ["std"] }

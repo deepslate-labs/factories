@@ -18,17 +18,21 @@
 //! - [`handlers`]: `#[messages]` basics - generation, decomposition,
 //!   dynamic registration
 //! - [`markers`]: parameter markers - `#[answer]`, `#[message]`, `#[envelope]`
+//! - [`defer`]: deferred work - `defer` / `defer_continue`, drain, abort
 //! - [`event_source`]: `#[event_source]` - the derive's autoref-detected driver
 //! - [`failure`]: actor failure - `die_on_err` modes, `#[context]` fail
+//! - [`hygiene`]: generated dispatch locals never shadow handler parameters
 //! - [`template`]: `ActorTemplate` bundles
 //! - [`attributes`]: docs and `#[cfg]` on `#[messages]` methods
 
 mod actor;
 mod attributes;
+mod defer;
 mod event_source;
 mod extensions;
 mod failure;
 mod handlers;
+mod hygiene;
 mod lane_channel;
 mod lifecycle;
 mod markers;

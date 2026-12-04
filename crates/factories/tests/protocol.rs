@@ -208,3 +208,15 @@ async fn local_protocol_handle_works() {
     let local2 = LocalCountingHandle::try_bind(any).expect("Calc speaks LocalCounting");
     assert_eq!(local2.total(Total).ask().await.expect("ask"), 5);
 }
+
+/// Without the `remote` feature the endpoint's name is taken by an alias, so
+/// enabling the feature cannot introduce a name collision.
+#[cfg(not(feature = "remote"))]
+#[test]
+fn remote_endpoint_name_is_reserved_without_the_feature() {
+    fn reserved(value: CountingRemote) -> core::convert::Infallible {
+        value
+    }
+
+    let _: fn(CountingRemote) -> core::convert::Infallible = reserved;
+}

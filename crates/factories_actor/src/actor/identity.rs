@@ -1,21 +1,21 @@
 use crate::actor::channel::DynActorChannel;
 use crate::actor::dispatch::ActorMessageDispatcher;
 use crate::actor::rtti::ActorRtti;
-use crate::actor::state::SharedActorState;
+use crate::actor::state::{ActorStatus, SharedActorState};
 use crate::actor::supervision::{ActorId, Subscription};
 use crate::actor::task::ActorTaskHandle;
-use crate::actor::{Actor, ActorRuntimeBinder};
+use crate::actor::{ActorEndpoint, ActorRuntimeBinder};
 use crate::message::rtti::MessageRtti;
 use core::fmt::{Debug, Formatter};
 
-pub(crate) struct ActorIdentity<A: Actor + ?Sized> {
+pub(crate) struct ActorIdentity<A: ActorEndpoint + ?Sized> {
     pub rtti: &'static ActorRtti,
     pub channel: A::Channel,
     pub binder: A::RuntimeBinder,
-    pub shared: SharedActorState<A>,
+    pub status: ActorStatus<A>,
 }
 
-impl<A: Actor + ?Sized> ActorIdentity<A> {
+impl<A: ActorEndpoint + ?Sized> ActorIdentity<A> {
     /// Create a new actor identity pointing to the given channel.
     pub const fn new(
         channel: A::Channel,
@@ -26,7 +26,7 @@ impl<A: Actor + ?Sized> ActorIdentity<A> {
             rtti: A::RTTI,
             channel,
             binder,
-            shared,
+            status: ActorStatus::new(shared),
         }
     }
 }
@@ -51,7 +51,7 @@ pub(crate) trait AnyActorIdentity: Debug {
     fn remove_subscriptions(&self, watcher: ActorId);
 }
 
-impl<A: Actor + ?Sized> AnyActorIdentity for ActorIdentity<A> {
+impl<A: ActorEndpoint + ?Sized> AnyActorIdentity for ActorIdentity<A> {
     fn rtti(&self) -> &'static ActorRtti {
         self.rtti
     }
@@ -65,19 +65,19 @@ impl<A: Actor + ?Sized> AnyActorIdentity for ActorIdentity<A> {
     }
 
     fn task(&self) -> Option<&ActorTaskHandle> {
-        self.shared.task()
+        self.status.shared().task()
     }
 
     fn add_subscription(&self, subscription: Subscription) {
-        self.shared.add_subscription(subscription);
+        self.status.shared().add_subscription(subscription);
     }
 
     fn remove_subscriptions(&self, watcher: ActorId) {
-        self.shared.remove_subscriptions(watcher);
+        self.status.shared().remove_subscriptions(watcher);
     }
 }
 
-impl<A: Actor + ?Sized> Debug for ActorIdentity<A> {
+impl<A: ActorEndpoint + ?Sized> Debug for ActorIdentity<A> {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ActorIdentity")
             .field("rtti", &(&raw const self.rtti))

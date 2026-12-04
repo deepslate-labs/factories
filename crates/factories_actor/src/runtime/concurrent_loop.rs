@@ -1,13 +1,15 @@
+use crate::actor::defer::DeferQueue;
 use crate::actor::event::EventDriver;
 use crate::actor::handle::WeakActorHandle;
 use crate::actor::state::SharedActorState;
-use crate::actor::work::SendFutureConverter;
+use crate::actor::work::{FutureWorkConverter, SendFutureConverter};
 use crate::actor::{Actor, ActorRunLoop};
-use crate::runtime::loop_support::{self, StandardDispatchContext, StandardLoop};
+use crate::runtime::loop_support::{self, DeferredSet, StandardDispatchContext, StandardLoop};
 use crate::spawn::SpawnableRunLoop;
 use core::fmt::{Debug, Formatter};
+use core::pin::pin;
 use futures::StreamExt;
-use futures::future::Either;
+use futures::future::{Either, pending, select};
 use futures::stream::FuturesUnordered;
 
 /// Run loop that runs message handlers concurrently in a work set.
@@ -16,20 +18,25 @@ use futures::stream::FuturesUnordered;
 /// the loop keeps pulling. Dispatch (lock acquisition) is serialized through the
 /// driver so acquisition order matches the order the driver yields messages.
 ///
-/// The loop ships the [`SendFutureConverter`]: handler work is `Send`, since its
+/// The loop drives work through any [`FutureWorkConverter`] and declares
+/// [`SendFutureConverter`] as its own. Handler work is `Send`, since the loop's
 /// task may migrate between executor threads.
 pub struct ConcurrentRunLoop<A: Actor + ?Sized> {
     dispatch_context: StandardDispatchContext<A>,
 }
 
-impl<A: Actor<RunLoop = Self> + ?Sized> StandardLoop<A> for ConcurrentRunLoop<A> {
+impl<A> StandardLoop<A> for ConcurrentRunLoop<A>
+where
+    A: Actor<RunLoop = Self, DispatchContext = StandardDispatchContext<A>> + ?Sized,
+{
     fn build(
         lock_strategy: A::LockStrategy,
         shared: SharedActorState<A>,
         self_ref: WeakActorHandle<A>,
+        defer: DeferQueue<A>,
     ) -> Self {
         Self {
-            dispatch_context: StandardDispatchContext::new(lock_strategy, shared, self_ref),
+            dispatch_context: StandardDispatchContext::new(lock_strategy, shared, self_ref, defer),
         }
     }
 
@@ -44,63 +51,66 @@ impl<A: Actor<RunLoop = Self> + ?Sized> StandardLoop<A> for ConcurrentRunLoop<A>
         A::LockStrategy: Send + Sync,
         A::Error: Send + Sync,
         WeakActorHandle<A>: Send + Sync,
+        A::Work: FutureWorkConverter,
     {
+        let ctx = &self.dispatch_context;
+        let mut mailbox_open = true;
+        let mut deferred = DeferredSet::default();
         let mut work_set = FuturesUnordered::new();
 
         loop {
-            // A handler failed or panicked: stop pulling and skip the drain -
-            // the actor state is compromised. The stop hook still runs.
-            if self.dispatch_context.shared().is_compromised() {
+            // A handler failed or panicked: stop pulling and drop the in-flight
+            // work - the actor state is compromised. The stop hook still runs.
+            if ctx.shared().is_compromised() {
                 break;
             }
 
-            let pull = self
-                .dispatch_context
-                .next_dispatch(&mut driver, &mut mailbox);
-            futures::pin_mut!(pull);
+            // Drained: mailbox ended, no handler left that could defer more,
+            // no deferred work left that could continue.
+            if !mailbox_open && work_set.is_empty() && ctx.deferred_idle(&deferred) {
+                break;
+            }
+
+            let continuation = pin!(ctx.next_deferred(&mut deferred));
+            let pull = mailbox_open;
+            let dispatch = pin!(async {
+                if pull {
+                    ctx.next_dispatch(&mut driver, &mut mailbox).await
+                } else {
+                    // Ended: don't ask the driver again.
+                    pending().await
+                }
+            });
+            let next = select(continuation, dispatch);
 
             // An empty work set resolves `next()` with `None` immediately;
             // selecting on it would busy-spin. Only race it when it has work.
-            let handler = if work_set.is_empty() {
-                match pull.await {
-                    Ok(Some(handler)) => handler,
-                    Ok(None) => break,
-                    Err(panic) => {
-                        self.dispatch_context.shared().record_panic(panic);
-                        break;
-                    }
-                }
+            let next = if work_set.is_empty() {
+                next.await
             } else {
-                match futures::future::select(work_set.next(), pull).await {
+                match select(work_set.next(), next).await {
                     // A handler panicked: record it and shut down.
                     Either::Left((Some(Some(panic)), _)) => {
-                        self.dispatch_context.shared().record_panic(panic);
+                        ctx.shared().record_panic(panic);
                         break;
                     }
-                    // A handler finished: take another lap to pull again.
+                    // A handler finished: take another lap.
                     Either::Left(_) => continue,
-                    Either::Right((Ok(Some(handler)), _)) => handler,
-                    Either::Right((Ok(None), _)) => break,
-                    Either::Right((Err(panic), _)) => {
-                        self.dispatch_context.shared().record_panic(panic);
-                        break;
-                    }
+                    Either::Right((next, _)) => next,
                 }
             };
 
-            work_set.push(loop_support::drive_capturing_panics(handler));
-        }
-
-        // Drive pending work to completion before shutting down, unless a
-        // failure or panic already compromised the state (then the in-flight
-        // work is dropped).
-        if !self.dispatch_context.shared().is_compromised() {
-            while let Some(outcome) = work_set.next().await {
-                if let Some(panic) = outcome {
-                    self.dispatch_context.shared().record_panic(panic);
-                    break;
+            match next {
+                Either::Left((Ok(Some(handler)), _)) | Either::Right((Ok(Some(handler)), _)) => {
+                    work_set.push(loop_support::drive_capturing_panics(handler));
                 }
-                if self.dispatch_context.shared().is_compromised() {
+                // A deferred work finished without a continuation: check the
+                // drain again.
+                Either::Left((Ok(None), _)) => {}
+                // The driver ended the mailbox.
+                Either::Right((Ok(None), _)) => mailbox_open = false,
+                Either::Left((Err(panic), _)) | Either::Right((Err(panic), _)) => {
+                    ctx.shared().record_panic(panic);
                     break;
                 }
             }
@@ -110,6 +120,8 @@ impl<A: Actor<RunLoop = Self> + ?Sized> StandardLoop<A> for ConcurrentRunLoop<A>
         // dispatch context (and hold guards), so they must be gone before
         // `run_stop_hook` takes the lock by value.
         drop(work_set);
+        // Deferred work cut short by a failure or panic goes now.
+        drop(deferred);
         self.dispatch_context.run_stop_hook().await;
     }
 }
@@ -132,7 +144,10 @@ impl<A: Actor<RunLoop = Self> + ?Sized> ActorRunLoop<A> for ConcurrentRunLoop<A>
 
 impl<A> SpawnableRunLoop<A> for ConcurrentRunLoop<A>
 where
-    A: Actor<RunLoop = Self> + Into<A::LockStrategy> + Send,
+    A: Actor<RunLoop = Self, DispatchContext = StandardDispatchContext<A>>
+        + Into<A::LockStrategy>
+        + Send,
+    A::Work: FutureWorkConverter,
     A::LockStrategy: Send + Sync,
     A::Error: Send + Sync + 'static,
 {

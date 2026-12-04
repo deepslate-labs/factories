@@ -10,6 +10,7 @@ members = [
     "crates/factories_capture_sink",
     "crates/factories_collect",
     "crates/factories_extension",
+    "crates/factories_remote",
     "crates/factories_rtti",
     "crates/factories_sync",
     "crates/factories_types_macro"
@@ -52,6 +53,7 @@ factories_capture_sink = { path = "crates/factories_capture_sink" }
 factories_collect = { path = "crates/factories_collect" }
 factories_extension = { path = "crates/factories_extension" }
 factories_mem = { path = "crates/factories_mem" }
+factories_remote = { path = "crates/factories_remote" }
 factories_rtti = { path = "crates/factories_rtti" }
 factories_sync = { path = "crates/factories_sync" }
 factories_types_macro = { path = "crates/factories_types_macro" }

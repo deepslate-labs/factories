@@ -44,7 +44,16 @@ impl ProtocolMessage {
         quote!(#[cfg(not(all(#(#predicates),*)))])
     }
 
-    /// The helper trait standing in for `MessageHandler<M>` in bounds when
+    /// This message's gate as one predicate: `all(...)` over its `#[cfg]`s.
+    fn gate(&self) -> TokenStream {
+        let predicates = self
+            .cfgs
+            .iter()
+            .filter_map(|attr| attr.meta.require_list().ok().map(|list| &list.tokens));
+        quote!(all(#(#predicates),*))
+    }
+
+    /// The helper trait standing in for `MessageReceiver<M>` in bounds when
     /// the message is gated (see [`protocol`]).
     fn speaks_ident(&self, trait_ident: &Ident) -> Ident {
         format_ident!("__{}Speaks_{}", trait_ident, self.method)
@@ -150,15 +159,15 @@ pub fn protocol(attrs: TokenStream, input: ItemTrait) -> TokenStream {
         }
     });
 
-    // The bounds both impls demand: `MessageHandler<M>` per message. Stable Rust
+    // The bounds both impls demand: `MessageReceiver<M>` per message. Stable Rust
     // has no attributes on `where` predicates, so a gated message is bounded
-    // through a helper trait instead, which *is* `MessageHandler<M>` (as a
+    // through a helper trait instead, which *is* `MessageReceiver<M>` (as a
     // supertrait, so the impls still get the bound elaborated) under the gate
     // and an empty, always-implemented trait outside it.
     let handler_bounds = messages.iter().map(|m| {
         let msg = &m.message;
         if m.cfgs.is_empty() {
-            quote!(#actor::MessageHandler<#msg>)
+            quote!(#actor::MessageReceiver<#msg>)
         } else {
             let speaks = m.speaks_ident(trait_ident);
             quote!(#speaks)
@@ -173,9 +182,9 @@ pub fn protocol(attrs: TokenStream, input: ItemTrait) -> TokenStream {
         quote! {
             #(#cfg_attrs)* #(#cfgs)*
             #[allow(non_camel_case_types)]
-            trait #speaks: #actor::MessageHandler<#msg> {}
+            trait #speaks: #actor::MessageReceiver<#msg> {}
             #(#cfg_attrs)* #(#cfgs)*
-            impl<__T: #actor::MessageHandler<#msg>> #speaks for __T {}
+            impl<__T: #actor::MessageReceiver<#msg>> #speaks for __T {}
 
             #(#cfg_attrs)* #not_cfg
             #[allow(non_camel_case_types)]
@@ -204,14 +213,14 @@ pub fn protocol(attrs: TokenStream, input: ItemTrait) -> TokenStream {
         let msg = &m.message;
         let cfgs = &m.cfgs;
         let slot = &m.method;
-        quote!(#(#cfgs)* #slot: <#actor_ty as #actor::MessageHandler<#msg>>::DISPATCHER.into_dispatcher(),)
+        quote!(#(#cfgs)* #slot: <#actor_ty as #actor::MessageReceiver<#msg>>::DISPATCHER.into_dispatcher(),)
     });
     let (erase, send_sync_bounds) = match locality {
         Locality::Shared => (
             quote!(erase_type),
             quote!(
-                <#actor_ty as #actor::Actor>::Channel: ::core::marker::Send + ::core::marker::Sync,
-                <#actor_ty as #actor::Actor>::Error: ::core::marker::Send + ::core::marker::Sync,
+                <#actor_ty as #actor::ActorEndpoint>::Channel: ::core::marker::Send + ::core::marker::Sync,
+                <#actor_ty as #actor::ActorEndpoint>::Error: ::core::marker::Send + ::core::marker::Sync,
             ),
         ),
         Locality::Local => (quote!(erase_type_local), TokenStream::new()),
@@ -247,6 +256,8 @@ pub fn protocol(attrs: TokenStream, input: ItemTrait) -> TokenStream {
          [`AnyActorHandle`](::factories::actor::handle::AnyActorHandle) via `try_bind`."
     );
 
+    let remote_endpoint = remote_endpoint(&input, &messages, locality, &krate);
+
     quote! {
         #(#trait_attrs)*
         #vis trait #trait_ident #supertrait_clause {
@@ -258,7 +269,7 @@ pub fn protocol(attrs: TokenStream, input: ItemTrait) -> TokenStream {
         #(#cfg_attrs)*
         impl<__A> #trait_ident for #handle::TypedActorHandle<__A>
         where
-            __A: #actor::Actor #(+ #handler_bounds_typed)*,
+            __A: #actor::ActorEndpoint #(+ #handler_bounds_typed)*,
             Self: ::core::marker::Sized,
             #self_pred
         {
@@ -285,7 +296,7 @@ pub fn protocol(attrs: TokenStream, input: ItemTrait) -> TokenStream {
         impl<__H> ::core::convert::From<__H> for #handle_ident
         where
             __H: #handle::DerivedHandle,
-            #actor_ty: #actor::Actor #(+ #handler_bounds)*,
+            #actor_ty: #actor::ActorEndpoint #(+ #handler_bounds)*,
             #send_sync_bounds
         {
             fn from(__handle: __H) -> Self {
@@ -319,6 +330,123 @@ pub fn protocol(attrs: TokenStream, input: ItemTrait) -> TokenStream {
         #(#cfg_attrs)*
         impl #trait_ident for #handle_ident {
             #(#handle_methods)*
+        }
+
+        #remote_endpoint
+    }
+}
+
+/// The most distinct `#[cfg]` gates a protocol's messages may carry for its
+/// remote endpoint to be generated. The endpoint is declared once per
+/// combination of gates, so the number of declarations doubles with each.
+const MAX_REMOTE_GATES: usize = 4;
+
+/// The protocol's remote endpoint, `<Trait>Remote`: declared through the
+/// facade's `declare_remote_endpoint!` if its `remote` feature is enabled, and
+/// an alias of [`Infallible`](core::convert::Infallible) otherwise.
+///
+/// `where` predicates take no attributes, so a gated message cannot be
+/// switched inside one declaration. The endpoint is instead declared once for
+/// every combination of the messages' gates, each under the `#[cfg]` that
+/// selects it, with exactly the messages that combination compiles in.
+fn remote_endpoint(
+    input: &ItemTrait,
+    messages: &[ProtocolMessage],
+    locality: Locality,
+    krate: &TokenStream,
+) -> TokenStream {
+    let trait_ident = &input.ident;
+    let vis = &input.vis;
+    let cfg_attrs: Vec<&Attribute> = util::cfgs(&input.attrs).collect();
+    let remote_ident = format_ident!("{}Remote", trait_ident);
+    let variant = match locality {
+        Locality::Shared => quote!(shared),
+        Locality::Local => quote!(local),
+    };
+    let doc = format!(
+        "Remote endpoint of the [`{trait_ident}`] protocol: an actor reached through the \
+         link `I`, receiving every message of the protocol."
+    );
+
+    // Each message type once, with its gate (`None` if always compiled in).
+    let mut seen = Vec::<String>::new();
+    let mut gates = Vec::<(String, TokenStream)>::new();
+    let mut entries = Vec::<(&Type, Option<usize>)>::new();
+    for message in messages {
+        let ty = &message.message;
+        let key = quote!(#ty).to_string();
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+
+        let gate = (!message.cfgs.is_empty()).then(|| {
+            let gate = message.gate();
+            let key = gate.to_string();
+            gates
+                .iter()
+                .position(|(known, _)| *known == key)
+                .unwrap_or_else(|| {
+                    gates.push((key, gate));
+                    gates.len() - 1
+                })
+        });
+        entries.push((ty, gate));
+    }
+
+    if gates.len() > MAX_REMOTE_GATES {
+        let error = format!(
+            "the remote endpoint of `{trait_ident}` supports at most {MAX_REMOTE_GATES} distinct \
+             `#[cfg]` gates on its methods"
+        );
+        return quote! {
+            #krate::cfg_remote! {
+                #(#cfg_attrs)*
+                ::core::compile_error!(#error);
+            }
+        };
+    }
+
+    let declarations = (0..1usize << gates.len()).map(|combination| {
+        let enabled = |gate: usize| combination & (1 << gate) != 0;
+        let selectors = gates.iter().enumerate().map(|(index, (_, gate))| {
+            if enabled(index) {
+                quote!(#gate)
+            } else {
+                quote!(not(#gate))
+            }
+        });
+        let listed = entries
+            .iter()
+            .filter(|(_, gate)| gate.is_none_or(enabled))
+            .map(|(ty, _)| ty);
+
+        quote! {
+            #(#cfg_attrs)*
+            #[cfg(all(#(#selectors),*))]
+            #krate::remote::declare_remote_endpoint!(
+                #[doc = #doc]
+                #vis #remote_ident, #variant, [#(#listed),*]
+            );
+        }
+    });
+
+    // Without the feature the name is still taken, so that enabling `remote`
+    // anywhere in the dependency tree cannot introduce a name collision.
+    let reserved_doc = format!(
+        "Reserved for the remote endpoint of the [`{trait_ident}`] protocol, which is declared \
+         under this name with the `remote` feature of `factories`."
+    );
+
+    quote! {
+        #krate::cfg_remote! {
+            #(#declarations)*
+        }
+
+        #krate::cfg_not_remote! {
+            #(#cfg_attrs)*
+            #[doc = #reserved_doc]
+            #vis type #remote_ident = ::core::convert::Infallible;
         }
     }
 }

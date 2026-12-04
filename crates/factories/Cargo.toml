@@ -34,8 +34,14 @@ dynamic-dispatch = ["factories_actor/dynamic-dispatch"]
 # Append-only capture/audit log of spawns, deaths, and message edges (pulls std).
 capture = ["factories_actor/capture", "dep:factories_capture_codec", "dep:factories_capture_sink"]
 
+# Actors reached through a transport: the traits a transport implements and
+# the channel of a remote endpoint.
+remote = ["dep:factories_remote"]
+
 [dependencies]
 factories_actor = { workspace = true }
+# Actors reached through a transport (only with the `remote` feature).
+factories_remote = { workspace = true, optional = true }
 # The capture wire-format codec + reference sink (only with the `capture` feature).
 factories_capture_codec = { workspace = true, optional = true }
 factories_capture_sink = { workspace = true, optional = true }

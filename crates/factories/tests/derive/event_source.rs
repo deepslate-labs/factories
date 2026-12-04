@@ -118,7 +118,7 @@ async fn event_source_actor_stops_through_the_standard_mailbox_arm() {
 
     // The handle stays alive; the source's mailbox arm closes the mailbox and
     // the drained `None` ends the loop.
-    handle.state().wait_for_terminal().await;
+    handle.status().wait_for_terminal().await;
     assert!(
         handle.get_total().await.is_err(),
         "the mailbox is closed once the actor finished"

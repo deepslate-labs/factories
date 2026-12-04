@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use factories::actor::Actor;
 use factories::actor::channel::ActorChannelSendError;
+use factories::actor::handle::ActorHandle;
 use factories::actor::lifecycle::{TerminationKind, TerminationReason};
 use factories::actor::supervision::Terminated;
 use factories::runtime::concurrent_loop::ConcurrentRunLoop;
@@ -52,16 +53,16 @@ macro_rules! abort_before_first_poll {
         #[tokio::test]
         async fn $test() {
             let actor = ActorLauncher::default().spawn(&TokioTaskSpawner::current(), $actor);
-            let task = actor.state().task().unwrap();
+            let task = actor.task().unwrap();
             // No await since `spawn`: the actor future has not been polled.
             task.abort();
             task.wait_for_termination().await;
 
-            tokio::time::timeout(WATCHDOG, actor.state().wait_for_terminal())
+            tokio::time::timeout(WATCHDOG, actor.status().wait_for_terminal())
                 .await
                 .expect("the aborted actor reaches Dead");
             assert!(matches!(
-                actor.state().termination_reason(),
+                actor.status().termination_reason(),
                 Some(TerminationReason::Aborted)
             ));
             assert!(matches!(
@@ -107,7 +108,7 @@ async fn watcher_is_notified() {
 
     let worker = ActorLauncher::default().spawn(&spawner, Serial);
     watcher.watch(&worker, 0);
-    let task = worker.state().task().unwrap();
+    let task = worker.task().unwrap();
     // No await since `spawn`: the worker future has not been polled.
     task.abort();
     task.wait_for_termination().await;

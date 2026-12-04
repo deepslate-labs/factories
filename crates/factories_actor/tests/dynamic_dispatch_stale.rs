@@ -11,8 +11,8 @@ use factories_actor::actor::handle::TypedActorHandle;
 use factories_actor::actor::rtti::ActorRtti;
 use factories_actor::actor::work::SendFutureConverter;
 use factories_actor::actor::{
-    AccessMode, Actor, ActorRunLoop, ActorRunLoopDispatchContext, ActorRuntimeBinder, LockStrategy,
-    MessageHandler,
+    AccessMode, Actor, ActorEndpoint, ActorRunLoop, ActorRunLoopDispatchContext,
+    ActorRuntimeBinder, LockStrategy, MessageHandler, MessageReceiver,
 };
 use factories_actor::factories_collect::GlobalCollectionEntry;
 use factories_actor::message::Message;
@@ -99,16 +99,21 @@ impl AccessMode<StaleActor> for ReadAccess {
 declare_actor_rtti!(STALE_ACTOR_RTTI, StaleActor);
 
 // SAFETY: The RTTI is declared for exactly this type.
-unsafe impl Actor for StaleActor {
+unsafe impl ActorEndpoint for StaleActor {
     const RTTI: &'static ActorRtti = STALE_ACTOR_RTTI;
 
     type Channel = StaleChannel;
     type Error = core::convert::Infallible;
     type RuntimeBinder = RegistryBinder<StaleActor>;
-    type LockStrategy = StaleLock;
-    type RunLoop = StaleLoop;
     type TypedHandle = TypedActorHandle<Self>;
     type SharedData = ();
+    type DispatchContext = <StaleLoop as ActorRunLoop<Self>>::DispatchContext;
+    type Work = <StaleLoop as ActorRunLoop<Self>>::WorkConverter;
+}
+
+impl Actor for StaleActor {
+    type LockStrategy = StaleLock;
+    type RunLoop = StaleLoop;
     type EventDriver = DefaultMailboxDriver;
 }
 
@@ -121,7 +126,9 @@ declare_message!(EarlyMsg, ());
 
 impl MessageHandler<EarlyMsg> for StaleActor {
     type AccessMode = ReadAccess;
+}
 
+impl MessageReceiver<EarlyMsg> for StaleActor {
     const DISPATCHER: StaticDispatcher<StaleActor, EarlyMsg> =
         declare_static_async_dispatcher!(StaleActor, EarlyMsg, |ctx| async move {
             drop(ctx);
@@ -137,7 +144,9 @@ declare_message!(LateMsg, ());
 
 impl MessageHandler<LateMsg> for StaleActor {
     type AccessMode = ReadAccess;
+}
 
+impl MessageReceiver<LateMsg> for StaleActor {
     const DISPATCHER: StaticDispatcher<StaleActor, LateMsg> =
         declare_static_async_dispatcher!(StaleActor, LateMsg, |ctx| async move {
             drop(ctx);

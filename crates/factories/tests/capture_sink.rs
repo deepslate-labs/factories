@@ -56,7 +56,7 @@ async fn buffered_sink_writes_a_decodable_capture() {
         .expect("init");
 
     handle.ping().await.expect("ask"); // external -> Node, an Ask message
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     drop(handle); // close the mailbox so the actor drains and stops
     state.wait_for_terminal().await;
 

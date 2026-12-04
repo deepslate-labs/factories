@@ -56,6 +56,28 @@ pub(crate) fn run_on_start<F: Future>(_: &'static str, _: ActorId, fut: F) -> F 
     fut
 }
 
+/// The span deferred work runs under: a short-lived `TRACE` span, child of the
+/// span the work was deferred from (the deferring handler's message span) - a
+/// child rather than that span itself, so the handler's span does not stretch
+/// over the deferred work.
+#[cfg(feature = "tracing")]
+pub(crate) fn deferred_span(
+    parent: &tracing::Span,
+    actor: &'static str,
+    id: ActorId,
+) -> tracing::Span {
+    let span = tracing::trace_span!(
+        parent: parent,
+        "factories.deferred",
+        actor.name = actor,
+        actor.id = id.as_usize() as u64,
+        otel.name = tracing::field::Empty,
+    );
+    #[cfg(feature = "opentelemetry")]
+    span.record("otel.name", alloc::format!("{actor}.deferred").as_str());
+    span
+}
+
 /// Record an error status on the currently-active span - the operation (handler
 /// or start hook) that just failed the actor. Emits the standard `error.type`
 /// attribute, plus the `otel.status_code` mapping under the `opentelemetry`

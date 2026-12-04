@@ -9,8 +9,10 @@
 //! message, so the locking model is untouched.
 
 use crate::actor::dispatch::{DispatchedActorMessage, DispatchedActorMessageContext};
+use crate::actor::extension::ExtensionSet;
 use crate::actor::state::SharedActorState;
-use crate::actor::{Actor, MessageHandler};
+use crate::actor::supervision::ActorId;
+use crate::actor::{Actor, MessageReceiver};
 use crate::message::Message;
 use crate::message::channel::AnswerSender;
 use crate::message::envelope::MessageEnvelope;
@@ -159,11 +161,6 @@ impl<'a, A: Actor + ?Sized> EventContext<'a, A> {
         self.lock_strategy.acquire_shared()
     }
 
-    /// The actor's shared state (lifecycle, failure).
-    pub fn state(&self) -> &'a SharedActorState<A> {
-        self.shared
-    }
-
     /// Whether a handler or hook asked the actor to finish
     /// ([`ActorContext::stop`](crate::actor::ActorContext::stop)).
     ///
@@ -176,8 +173,18 @@ impl<'a, A: Actor + ?Sized> EventContext<'a, A> {
         self.shared.should_stop()
     }
 
+    /// This actor's process-unique, never-reused identity.
+    pub fn id(&self) -> ActorId {
+        self.shared.id()
+    }
+
+    /// The set of type-erased extensions injected at spawn.
+    pub fn extensions(&self) -> &'a ExtensionSet {
+        self.shared.extensions()
+    }
+
     /// The actor's lock-free shared data
-    /// ([`Actor::SharedData`]) -
+    /// ([`ActorEndpoint::SharedData`](crate::actor::ActorEndpoint::SharedData)) -
     /// the coordination channel shared with message handlers.
     pub fn shared_data(&self) -> &'a A::SharedData {
         self.shared.shared_data()
@@ -188,7 +195,7 @@ impl<'a, A: Actor + ?Sized> EventContext<'a, A> {
     /// Return it from [`EventDriver::next`] to have the run loop dispatch it.
     pub fn message<M: Message>(&self, message: M) -> DispatchedActorMessage
     where
-        A: MessageHandler<M>,
+        A: MessageReceiver<M>,
     {
         self.message_with(message, None)
     }
@@ -200,9 +207,9 @@ impl<'a, A: Actor + ?Sized> EventContext<'a, A> {
         answer_sender: Option<AnswerSender<M>>,
     ) -> DispatchedActorMessage
     where
-        A: MessageHandler<M>,
+        A: MessageReceiver<M>,
     {
-        let dispatcher = <A as MessageHandler<M>>::DISPATCHER.into_dispatcher();
+        let dispatcher = <A as MessageReceiver<M>>::DISPATCHER.into_dispatcher();
 
         // SAFETY: the dispatcher is `A`'s declaration-checked static dispatcher
         //         for `M`, and the envelope is built from an `M` right here -

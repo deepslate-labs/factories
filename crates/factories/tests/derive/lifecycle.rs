@@ -74,13 +74,13 @@ async fn derived_lifecycle_hooks_run_in_order() {
         .expect("hooked init is infallible");
 
     // `on_start` ran before `Running` became observable.
-    let log = handle.state().shared_data().clone();
+    let log = handle.status().shared_data().clone();
     assert_eq!(log.snapshot(), ["start"], "on_start runs before Running");
 
     handle.ping().await.expect("ask");
     assert_eq!(log.snapshot(), ["start", "ping"]);
 
-    let state = handle.state().clone();
+    let state = handle.status().clone();
     drop(handle);
 
     state.wait_for_terminal().await;
@@ -100,13 +100,13 @@ async fn derived_actor_stops_itself() {
         .spawn_ready(&spawner, Hooked)
         .await
         .expect("hooked init is infallible");
-    let log = handle.state().shared_data().clone();
+    let log = handle.status().shared_data().clone();
 
     handle.ping().await.expect("ask");
     handle.finish().await.expect("ask");
 
     // The handle stays alive: the request alone ends the actor.
-    handle.state().wait_for_terminal().await;
+    handle.status().wait_for_terminal().await;
     assert_eq!(
         log.snapshot(),
         ["start", "ping", "finish", "stop:finished"],
