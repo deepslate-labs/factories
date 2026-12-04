@@ -103,6 +103,41 @@ pub use factories_capture_codec as capture_codec;
 #[cfg(feature = "capture")]
 pub use factories_capture_sink as capture_sink;
 
+#[cfg(feature = "remote")]
+pub use factories_remote as remote;
+
+/// Expand the body only if the `remote` feature is enabled.
+#[cfg(feature = "remote")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! cfg_remote {
+    ($($body:tt)*) => { $($body)* };
+}
+
+/// The `remote` feature is disabled, so this expands to nothing.
+#[cfg(not(feature = "remote"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! cfg_remote {
+    ($($body:tt)*) => {};
+}
+
+/// Expand the body only if the `remote` feature is disabled.
+#[cfg(not(feature = "remote"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! cfg_not_remote {
+    ($($body:tt)*) => { $($body)* };
+}
+
+/// The `remote` feature is enabled, so this expands to nothing.
+#[cfg(feature = "remote")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! cfg_not_remote {
+    ($($body:tt)*) => {};
+}
+
 pub mod prelude {
     //! The common surface for writing and spawning actors.
     //!

@@ -42,3 +42,17 @@ macro_rules! cfg_capture {
 macro_rules! cfg_capture {
     ($($body:tt)*) => {};
 }
+
+/// Expands to nothing: remote endpoints are declared through the `factories`
+/// facade, whose own `cfg_remote!` follows its `remote` feature.
+#[macro_export]
+macro_rules! cfg_remote {
+    ($($body:tt)*) => {};
+}
+
+/// Expands its body: the counterpart of [`cfg_remote!`], which never does in
+/// this crate.
+#[macro_export]
+macro_rules! cfg_not_remote {
+    ($($body:tt)*) => { $($body)* };
+}
