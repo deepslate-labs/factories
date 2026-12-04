@@ -72,6 +72,9 @@ pub const fn assert_send_sync<T: Send + Sync + ?Sized>() {}
 ///   is dropped.
 /// - `bind_owned(link)` also returns the [`RemoteOwner`] that ends the actor.
 ///
+/// For the receiving side of a transport, `CounterRemote::visit_messages`
+/// passes every listed message type to a [`RemoteMessageVisitor`].
+///
 /// The second argument selects the thread safety of the endpoint:
 ///
 /// - `shared` requires the link and its error to be `Send + Sync`. The handle
@@ -84,6 +87,7 @@ pub const fn assert_send_sync<T: Send + Sync + ?Sized>() {}
 /// [`Remote`]: crate::Remote
 /// [`RemoteMessage`]: crate::RemoteMessage
 /// [`RemoteOwner`]: crate::RemoteOwner
+/// [`RemoteMessageVisitor`]: crate::RemoteMessageVisitor
 /// [`ActorEndpoint`]: factories_actor::actor::ActorEndpoint
 #[macro_export]
 macro_rules! declare_remote_endpoint {
@@ -222,6 +226,17 @@ macro_rules! declare_remote_endpoint {
                 $crate::RemoteOwner<Self>,
             ) {
                 $crate::bind_owned(link, $crate::RemoteBinder::new())
+            }
+        }
+
+        impl $name<()> {
+            /// Visits every message type of the endpoint, in the order they
+            /// were declared.
+            $vis fn visit_messages<__V>(visitor: &mut __V)
+            where
+                $(__V: $crate::RemoteMessageVisitor<$message>,)*
+            {
+                $(<__V as $crate::RemoteMessageVisitor<$message>>::visit(visitor);)*
             }
         }
     };

@@ -64,6 +64,18 @@ pub trait RemoteMessage<M: Message>: Remote {
     fn encode(&self, message: M, answer: Option<AnswerSender<M>>) -> Self::Frame;
 }
 
+/// A visitor of the message types of a remote endpoint.
+///
+/// The receiving side of a transport implements this for every message type
+/// it can receive, with its own bounds on `M`. An endpoint declared with
+/// [`declare_remote_endpoint!`] calls [`visit`](Self::visit) once per message
+/// from its `visit_messages` function, which lets the transport build its
+/// lookup from incoming messages to typed deliveries.
+pub trait RemoteMessageVisitor<M: Message> {
+    /// Visits the message type `M`.
+    fn visit(&mut self);
+}
+
 /// The [`ActorEndpoint::Work`] of a remote endpoint over the link `I`: one
 /// frame per message.
 pub struct FrameWork<I>(PhantomData<fn(I)>);
