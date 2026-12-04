@@ -229,6 +229,15 @@ impl LifecycleCell {
     }
 }
 
+/// The termination watchers of an actor.
+enum Subscriptions {
+    /// The actor has not notified its watchers yet.
+    Open(Vec<Subscription>),
+
+    /// The watchers were notified that the actor terminated with this kind.
+    Closed(TerminationKind),
+}
+
 struct InnerSharedActorState<A: ActorEndpoint + ?Sized> {
     id: ActorId,
     reason: OnceCell<TerminationReason<A>>,
@@ -238,7 +247,7 @@ struct InnerSharedActorState<A: ActorEndpoint + ?Sized> {
     // to its watcher, so this never keeps a watcher alive; non-generic
     // (`Subscription` is erased), so it never couples this state to
     // `A::Channel: Send`. Drained and delivered on the terminal transition.
-    subscriptions: Mutex<Vec<Subscription>>,
+    subscriptions: Mutex<Subscriptions>,
 
     // Late-bound: the run loop future captures the shared state *before* the
     // spawner produces the task handle, so the handle is attached post-spawn.
@@ -267,7 +276,7 @@ impl<A: ActorEndpoint + ?Sized> InnerSharedActorState<A> {
             id: ActorId::new(),
             reason: OnceCell::new(),
             lifecycle: LifecycleCell::new(),
-            subscriptions: Mutex::new(Vec::new()),
+            subscriptions: Mutex::new(Subscriptions::Open(Vec::new())),
             task: OnceCell::new(),
             shared_data: A::SharedData::default(),
             extensions,
@@ -368,30 +377,54 @@ impl<A: ActorEndpoint + ?Sized> SharedActorState<A> {
         self.inner.id
     }
 
-    /// Register a termination subscription (a watcher to notify on death).
+    /// Registers a termination subscription, which is delivered when the actor
+    /// terminates.
     ///
-    /// Appended to this (the watched) actor's set; delivered on the terminal
-    /// transition. Registering after the actor is already dead simply never
-    /// fires (the set was drained at termination).
+    /// If the watchers were already notified, the subscription is delivered
+    /// immediately on the current thread, as
+    /// [`Subscription::deliver_now`] describes.
     pub(crate) fn add_subscription(&self, subscription: Subscription) {
-        self.inner.subscriptions.with_lock(|subscriptions| {
-            subscriptions.push(subscription);
-        });
+        let late = self
+            .inner
+            .subscriptions
+            .with_lock(|subscriptions| match subscriptions {
+                Subscriptions::Open(list) => {
+                    list.push(subscription);
+                    None
+                }
+                Subscriptions::Closed(kind) => Some((subscription, *kind)),
+            });
+
+        if let Some((subscription, kind)) = late {
+            subscription.deliver_now(self.id(), A::RTTI, kind);
+        }
     }
 
     /// Remove every subscription registered by the given watcher (its `unwatch`).
     pub(crate) fn remove_subscriptions(&self, watcher: ActorId) {
         self.inner.subscriptions.with_lock(|subscriptions| {
-            subscriptions.retain(|subscription| subscription.watcher_id() != watcher);
+            if let Subscriptions::Open(list) = subscriptions {
+                list.retain(|subscription| subscription.watcher_id() != watcher);
+            }
         });
     }
 
-    /// Drain the recorded subscriptions, returning them with the termination
-    /// kind to deliver. `None` if no reason is recorded yet.
+    /// Closes the subscription set and returns its subscriptions with the
+    /// termination kind to deliver.
+    ///
+    /// Returns `None` if no reason is recorded yet or the set is already
+    /// closed.
     fn take_subscriptions(&self) -> Option<(TerminationKind, Vec<Subscription>)> {
         let kind = self.inner.reason.get().map(TerminationReason::kind)?;
-        let subscriptions = self.inner.subscriptions.with_lock(core::mem::take);
-        Some((kind, subscriptions))
+
+        let previous = self.inner.subscriptions.with_lock(|subscriptions| {
+            core::mem::replace(subscriptions, Subscriptions::Closed(kind))
+        });
+
+        match previous {
+            Subscriptions::Open(list) => Some((kind, list)),
+            Subscriptions::Closed(_) => None,
+        }
     }
 
     /// Drain the subscriptions and deliver a termination signal to each watcher,

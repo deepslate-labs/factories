@@ -75,6 +75,8 @@ impl<A: ActorEndpoint + ?Sized> TypedActorHandle<A> {
     ///
     /// Unidirectional and non-owning: the watch keeps neither actor alive (this
     /// actor is held weakly on the watched side).
+    ///
+    /// If `watched` has already terminated, the signal is delivered immediately.
     pub fn watch(&self, watched: &impl ActorHandle, tag: u64)
     where
         A: MessageReceiver<Terminated> + 'static,
@@ -91,6 +93,8 @@ impl<A: ActorEndpoint + ?Sized> TypedActorHandle<A> {
     ///
     /// Unidirectional and non-owning: the watch keeps neither actor alive (this
     /// actor is held weakly on the watched side).
+    ///
+    /// If `watched` has already terminated, the signal is delivered immediately.
     pub fn watch_with_policy(
         &self,
         watched: &impl ActorHandle,

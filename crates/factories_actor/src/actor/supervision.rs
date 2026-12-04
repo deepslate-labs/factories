@@ -130,7 +130,8 @@ pub enum WatchDeliveryPolicy {
     /// This is the default policy and may block the sender if the watcher's
     /// mailbox is full. factories will always try to use async wait with
     /// this policy, but if the notification is generated from the destructor
-    /// of an actor, this policy allows blocking the sender.
+    /// of an actor, or by a watch on an actor that already terminated, this
+    /// policy allows blocking the sender.
     ///
     /// While this is usually the expected behavior, it is possible to build
     /// deadlocks with this mechanism. Where blocking is impossible outright,
@@ -143,7 +144,8 @@ pub enum WatchDeliveryPolicy {
     /// for mailbox space to free up.
     ///
     /// Using this policy means [`Terminated`] notifications may get lost if the watcher's
-    /// mailbox is full and the notification is generated from the destructor of an actor.
+    /// mailbox is full and the notification is generated from the destructor of an actor
+    /// or by a watch on an actor that already terminated.
     ///
     /// Use with care as this policy may lead to the loss of termination notifications
     /// and subsequently leak resources if not properly handled by the watcher.
@@ -245,12 +247,11 @@ impl Subscription {
         }
     }
 
-    /// Synchronous delivery for the terminal `Drop` path (task abort /
-    /// uncaptured panic), where awaiting is impossible. The delivery policy
-    /// decides what a full
-    /// mailbox means: [`Always`](WatchDeliveryPolicy::Always) blocks the
-    /// current thread until there is room (or the watcher dies), the other
-    /// policies drop the signal.
+    /// Delivers a [`Terminated`] to this subscriber without awaiting.
+    ///
+    /// If the watcher's mailbox is full, [`Always`](WatchDeliveryPolicy::Always)
+    /// blocks the current thread until there is room or the watcher dies. The
+    /// other policies drop the signal.
     pub(crate) fn deliver_now(
         &self,
         watched: ActorId,

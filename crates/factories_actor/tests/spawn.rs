@@ -825,6 +825,31 @@ async fn watcher_receives_terminated_on_failure() {
     assert_eq!(deaths, vec![(7, TerminationKind::Failed)]);
 }
 
+// Multi-threaded: the delivery runs inside `watch`, and its blocking send needs
+// `block_in_place` on a bounded mailbox.
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_on_terminated_actor_delivers_immediately() {
+    let spawner = TokioTaskSpawner::current();
+
+    let watcher = ActorLauncher::default()
+        .spawn_ready(&spawner, Supervisor)
+        .await
+        .expect("supervisor init is infallible");
+
+    let watched = ActorLauncher::default()
+        .spawn_ready(&spawner, Fragile)
+        .await
+        .expect("fragile init is infallible");
+
+    watched.tell(Detonate).send().await.expect("tell");
+    watched.status().wait_for_terminal().await;
+
+    watcher.watch(&watched, 9);
+
+    let deaths = watcher.ask(GetDeaths).exchange().await.expect("ask");
+    assert_eq!(deaths, vec![(9, TerminationKind::Failed)]);
+}
+
 // A watched actor that panics, to exercise the panic-capture path: the loop
 // catches the unwind and watchers observe the `Panicked` kind.
 struct Doomed;

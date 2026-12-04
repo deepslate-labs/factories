@@ -540,6 +540,8 @@ impl<'a, A: Actor + ?Sized> ActorContext<'a, A> {
     /// [`TypedActorHandle::watch`](handle::TypedActorHandle::watch): it uses this
     /// actor's own weak self-reference, so no handle to self is needed. Requires
     /// `Self: MessageReceiver<Terminated>`.
+    ///
+    /// If `watched` has already terminated, the signal is delivered immediately.
     pub fn watch(&self, watched: &impl handle::ActorHandle, tag: u64)
     where
         A: MessageReceiver<supervision::Terminated> + 'static,
@@ -557,6 +559,8 @@ impl<'a, A: Actor + ?Sized> ActorContext<'a, A> {
     /// [`TypedActorHandle::watch`](handle::TypedActorHandle::watch): it uses this
     /// actor's own weak self-reference, so no handle to self is needed. Requires
     /// `Self: MessageReceiver<Terminated>`.
+    ///
+    /// If `watched` has already terminated, the signal is delivered immediately.
     pub fn watch_with_policy(
         &self,
         watched: &impl handle::ActorHandle,
